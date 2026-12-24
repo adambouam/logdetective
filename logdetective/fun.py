@@ -7,41 +7,55 @@ from __future__ import annotations
 
 import os
 import random
-from dataclasses import dataclass
 from pathlib import Path
 
-# The Log. The styles also tell `face` which parts can move.
-HAT, BARK, CUT, EYE, MOUTH, NOTE = ("class:hat", "class:bark", "class:cut", "class:eye", "class:mouth",
-                                    "class:note")
-MASCOT = [
-    [(HAT, "    ▄████▄     ")],
-    [(HAT, "  ▀▀▀▀▀▀▀▀▀▀   ")],
-    [(BARK, " ╭──────────┬"), (CUT, "─╮")],
-    [(BARK, " │  "), (EYE, "■"), ("", "  "), (EYE, "■"), (BARK, "  "), (NOTE, "~"), (BARK, " │"), (CUT, "◎│")],
-    [(BARK, " ╰────"), (MOUTH, "─"), (BARK, "─────┴"), (CUT, "─╯")],
-]
+LEAF, BARK, CUT, FACE, LENS = "class:leaf", "class:bark", "class:cut", "class:face", "class:lens"
+MARK = "class:mascot"  # starts each line of the drawing, followed by its row number
+
+# The Log: a wooden log with a leaf.
+MASCOT = [[(f"{MARK}{row}", ""), *line] for row, line in enumerate([
+    [(LEAF, "       ▗▞▘     ")],
+    [(BARK, " ╭─────"), (LEAF, "┴"), (BARK, "────┬"), (CUT, "─╮")],
+    [(BARK, " │  "), (FACE, "■"), ("", "  "), (FACE, "■"), (CUT, "  ~"), (BARK, " │"), (CUT, "◎│")],
+    [(BARK, " ╰────"), (FACE, "─"), (BARK, "─────┴"), (CUT, "─╯")],
+])]
 MASCOT_WIDTH = 15
 
 
-@dataclass(frozen=True)
 class Look:
-    seconds: float
-    left: str = "■"
-    right: str = "■"
-    mouth: str = "─"
-    hat: int = 0  # columns the hat is moved to the right
-    note: str = "~"
+    """What The Log shows for some seconds: characters that replace those of the drawing."""
 
+    def __init__(self, seconds: float, *changes: dict):
+        self.seconds = seconds
+        self.cells = {cell: new for change in changes for cell, new in change.items()}  # (row, column)
+
+
+def _eyes(left: str, right: str) -> dict:
+    return {(2, 4): (FACE, left), (2, 7): (FACE, right)}
+
+
+def _mouth(char: str) -> dict:
+    return {(3, 6): (FACE, char)}
+
+
+def _note(char: str) -> dict:
+    return {(2, 10): (CUT, char)}
+
+
+_LENS_RIGHT = {(2, 6): (LENS, "("), (2, 8): (LENS, ")"), (3, 9): (LENS, "╲")}
+_LENS_LEFT = {(2, 3): (LENS, "("), (2, 5): (LENS, ")"), (3, 2): (LENS, "╱")}
+_LEAF_LEFT = {(0, 5 + i): (LEAF, char) for i, char in enumerate("▝▚▖  ")}
 
 # When the window opens, The Log makes one of these moves and then rests for good.
-WAIT = Look(1.0)
+WAIT = Look(0.8)
 MOVES = {
-    "wink": [WAIT, Look(0.5, right="─")],
-    "smile": [WAIT, Look(1.8, "^", "^", "▽")],
-    "hat tip": [WAIT, Look(0.2, hat=1), Look(0.9, hat=2), Look(0.2, hat=1)],
-    "yawn": [Look(1.0, "─", "─"), Look(1.2, "─", "─", "o"), Look(0.5, "─", "─")],
-    "whistle": [WAIT, Look(0.5, mouth="o", note="♪"), Look(0.3, mouth="o", note=" "),
-                Look(0.5, mouth="o", note="♪"), Look(0.3, mouth="o", note=" "), Look(0.6, mouth="o", note="♪")],
+    "magnifying glass": [WAIT, Look(1.1, _LENS_RIGHT), Look(1.1, _LENS_LEFT), Look(0.6, _LENS_RIGHT)],
+    "wink": [WAIT, Look(0.5, _eyes("■", "─"))],
+    "smile": [WAIT, Look(1.8, _eyes("^", "^"), _mouth("▽"))],
+    "yawn": [Look(1.0, _eyes("─", "─")), Look(1.2, _eyes("─", "─"), _mouth("o")), Look(0.5, _eyes("─", "─"))],
+    "whistle": [WAIT, *(Look(seconds, _mouth("o"), _note(char))
+                        for seconds, char in ((0.5, "♪"), (0.3, " "), (0.5, "♪"), (0.3, " "), (0.6, "♪")))],
+    "rustle": [WAIT, Look(0.35, _LEAF_LEFT), Look(0.35), Look(0.35, _LEAF_LEFT)],
 }
 
 READING = ["Dusting for fingerprints", "Collecting evidence", "Interviewing the logs", "Canvassing the scene",
@@ -62,8 +76,8 @@ def move_seconds(move: list[Look]) -> float:
 
 
 def face(line: list, move: list[Look], elapsed: float) -> list:
-    """The line of the drawing as it looks this long after the move began."""
-    if elapsed < 0 or not any(f[0] in (EYE, MOUTH, HAT, NOTE) for f in line):
+    """A line of the drawing as it looks this long after the move began. Other lines stay as they are."""
+    if elapsed < 0 or not line or not line[0][0].startswith(MARK):
         return line
     for look in move:
         if elapsed < look.seconds:
@@ -71,16 +85,15 @@ def face(line: list, move: list[Look], elapsed: float) -> list:
         elapsed -= look.seconds
     else:
         return line
-    eyes = iter((look.left, look.right))
-    out = []
+    row = int(line[0][0].removeprefix(MARK))
+    changes = {column: new for (r, column), new in look.cells.items() if r == row}
+    out, column = [], 0
     for style, text, *rest in line:
-        if style == EYE:
-            text = next(eyes)
-        elif style == HAT and look.hat:
-            text = " " * look.hat + text[:-look.hat]
+        if column >= MASCOT_WIDTH or not text:  # the words next to the drawing
+            out.append((style, text, *rest))
         else:
-            text = {MOUTH: look.mouth, NOTE: look.note}.get(style, text)
-        out.append((style, text, *rest))
+            out += [changes.get(column + i, (style, char)) for i, char in enumerate(text)]
+        column += len(text)
     return out
 
 

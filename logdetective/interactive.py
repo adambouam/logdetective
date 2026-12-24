@@ -274,7 +274,7 @@ class Shell:
     def banner(self) -> None:
         columns = self.output.get_size().columns
         if self.fun and columns >= 78:
-            texts = [[], [("class:strong", f"logdetective {__version__}")],
+            texts = [[("class:strong", f"logdetective {__version__}")],
                      [("", "Finds what caused an outage in your logs.")],
                      [("", "Drop a file or folder, paste logs, or type / for commands.")],
                      [("class:dim", "Not an AI: commands and text search, all on this computer.")]]

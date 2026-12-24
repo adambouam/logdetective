@@ -43,14 +43,14 @@ STYLE = Style.from_dict({
     "strong": "bold", "dim": "ansibrightblack", "good": "ansigreen", "warn": "ansiyellow",
     "bad": "ansired", "code": "ansicyan", "quote": "ansibrightblack", "accent": "ansicyan bold",
     "border": "ansibrightblack", "selected": "bold", "button": "", "button.selected": "reverse bold",
-    "hat": "#005faf", "bark": "#005fd7", "cut": "#0087d7", "note": "#0087d7", "eye": "bold", "mouth": "bold",
+    "bark": "#005fd7", "cut": "#0087d7", "leaf": "#00af00", "lens": "#5fafff", "face": "bold",
     # The light is the terminal's own text color, so it shows on dark and light backgrounds.
     "shine": "#005fd7", "shine.near": "#5fafff", "shine.peak": "noinherit bold",
 })
 # For terminals that cannot show Unicode.
 ASCII = str.maketrans({"\u256d": "+", "\u256e": "+", "\u2570": "+", "\u256f": "+", "\u2500": "-",
                        "\u2502": "|", "\u276f": ">", "\u2191": "^", "\u2193": "v", "\u00b7": "-",
-                       "\u252c": "+", "\u2534": "+", "\u2580": "=", "\u25a0": "o", "\u25ce": "@", "\u25bd": "v", "\u266a": "*", "\u2026": "...",
+                       "\u252c": "+", "\u2534": "+", "\u25a0": "o", **dict(zip("▗▞▘▝▚▖╱╲", "./''\\./\\")), "\u25ce": "@", "\u25bd": "v", "\u266a": "*", "\u2026": "...",
                        **dict(zip("\u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588", "_..::==#"))})
 PASTE = re.compile(r"\[Pasted (?:[\d,]+ lines|1 line) #(\d+)\]")
 MENU_ROWS = 10

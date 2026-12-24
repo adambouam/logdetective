@@ -352,7 +352,6 @@ class Playful(SessionTest):
                 drawn = [fun.face(row, move, tenth / 10) for row in fun.MASCOT]
                 rows = ["".join(t for _, t in row) for row in drawn]
                 self.assertEqual({get_cwidth(r) for r in rows}, {fun.MASCOT_WIDTH}, rows)
-                self.assertEqual([r.count(c) for r, c in zip(rows, "\u2588\u2580")], [4, 10])  # the whole hat
                 seen.add("\n".join(rows))
                 "".join(rows).translate(ASCII).encode("ascii")  # terminals without Unicode show it too
             self.assertGreater(len(seen), 1, name)
@@ -360,7 +359,19 @@ class Playful(SessionTest):
             self.assertLess(fun.move_seconds(move), 4)
 
     def test_a_wink_closes_one_eye_only(self):
-        self.assertEqual("".join(t for _, t in fun.face(fun.MASCOT[3], MOVES["wink"], 1.2))[:9], " \u2502  \u25a0  \u2500 ")
+        self.assertEqual("".join(t for _, t in fun.face(fun.MASCOT[2], MOVES["wink"], 1.0))[:9], " \u2502  \u25a0  \u2500 ")
+
+    def test_the_magnifying_glass_visits_both_eyes(self):
+        rows = [["".join(t for _, t in fun.face(row, MOVES["magnifying glass"], s)) for row in fun.MASCOT[2:]]
+                for s in (1, 2, 3, 9)]
+        self.assertEqual([r[0][2:9] for r in rows], ["  \u25a0 (\u25a0)", " (\u25a0) \u25a0 ", "  \u25a0 (\u25a0)", "  \u25a0  \u25a0 "])
+        self.assertEqual(["\u2572" in r[1] or "\u2571" in r[1] for r in rows], [True, True, True, False])
+
+    def test_only_the_drawing_changes(self):
+        beside = [("", "   "), ("class:strong", "\u25a0 text \u25a0")]
+        for moment in (0, 1, 2, 9):
+            self.assertEqual(fun.face([*fun.MASCOT[2], *beside], MOVES["smile"], moment)[-2:], beside)
+            self.assertEqual(fun.face(beside, MOVES["smile"], moment), beside)
 
     def test_every_move_gets_its_turn(self):
         with mock.patch.object(fun, "MOVES", MOVES):
@@ -368,9 +379,9 @@ class Playful(SessionTest):
         self.assertLessEqual(max(map(len, [*fun.READING, fun.RANKING, fun.TRACING])), 26)
 
     def faces(self, **options):
-        with mock.patch.object(fun, "MOVES", {"smile": [fun.Look(0.6), fun.Look(0.6, "^", "^", "\u25bd")]}):
+        with mock.patch.object(fun, "MOVES", {"smile": [fun.Look(0.6), fun.Look(0.6, *(l.cells for l in MOVES["smile"]))]}):
             self.play("a", lambda: time.sleep(0.7), "b", lambda: time.sleep(0.8), "c", **options)
-        return [s.split("\n")[3][:16] for s in self.screens[1:4]]
+        return [s.split("\n")[2][:16] for s in self.screens[1:4]]
 
     def test_it_smiles_once_and_rests(self):
         first, then, last = self.faces()
@@ -390,8 +401,8 @@ class Playful(SessionTest):
         for columns in (78, 80):
             self.play(columns=columns)
             rows = self.screens[0].split("\n")
-            self.assertTrue(rows[4].endswith("all on this computer."), rows[4])
-            self.assertEqual(rows[5], "")
+            self.assertTrue(rows[3].endswith("all on this computer."), rows[3])
+            self.assertEqual(rows[4], "")
 
     def scan(self, *keys):
         """What the bottom row shows during a scan, in the order it was shown."""
@@ -462,7 +473,7 @@ class FullWindow(SessionTest):
         self.assertIn("use /copy", end)
         self.assertNotIn("more", divider(end))
         self.assertNotEqual(up, end)
-        self.assertIn("logdetective", home.split("\n")[1])
+        self.assertIn("logdetective", home.split("\n")[0])
         self.assertEqual(down.split("\n")[0], home.split("\n")[3])
         self.assertEqual(back, home)
 
