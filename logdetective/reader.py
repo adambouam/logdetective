@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import csv
 import glob
 import gzip
+import html
 import io
 import json
 import os
@@ -24,6 +26,7 @@ MAX_LINE = 1 << 20  # characters read from one line; the rest is discarded
 MAX_TEXT = 16_000  # characters kept from one text line
 MAX_EXTRA_LINES = 100  # stack-trace lines kept per entry
 MAX_EXTRA_LINE = 500
+HEADER_CHARS = 500  # thread, host and logger stand within these
 SNIFF_BYTES = 8192
 PROGRESS_LINES = 20_000
 
@@ -42,7 +45,7 @@ _LEVEL_NAMES = {
 }
 _UPPER = "|".join(sorted(_LEVEL_NAMES, key=len, reverse=True))
 _LEVEL_KV = re.compile(r"\b(?:level|lvl|severity|loglevel)[\"']?\s*[=:]\s*[\"']?([A-Za-z]+)", re.I)
-_LEVEL_WORD = re.compile(r"(?:^|(?<=[\s\[(|<:\"=]))(" + _UPPER + r")(?=$|[\s\])|>:\",])")
+_LEVEL_WORD = re.compile(r"(?:^|(?<=[\s\[(|<:\"=,]))(" + _UPPER + r")(?=$|[\s\])|>:\",])")
 # A level in any case directly after the timestamp: "info: ...", "[error] ...", "[web] warn: ...".
 _ANY_CASE = r"trace|debug|info|notice|warn(?:ing)?|err(?:or)?|crit(?:ical)?|severe|fatal"
 _LEVEL_FIRST = re.compile(r"\s*(?P<label>(?!\[\s*(?:" + _ANY_CASE + r")\s*\])\[[^\]]{1,60}\]\s*)?"
@@ -52,14 +55,15 @@ _LEVEL_BRACKET = re.compile(r"\[(?:[\w-]+:)?([a-z]+)\]")
 _LEVEL_STRIP = re.compile(r"[\s\[(|<:-]*\b(?:" + _UPPER + r")\b[\s\])|>:-]*")
 
 _TIME_KEYS = ("timestamp", "@timestamp", "time", "ts", "datetime", "date", "eventTime",
-              "event_time", "asctime", "t")
-_LEVEL_KEYS = ("level", "severity", "lvl", "loglevel", "log.level", "levelname", "log_level")
-_MESSAGE_KEYS = ("message", "msg", "log", "event", "text", "short_message")
+              "event_time", "asctime", "t", "@t")
+_LEVEL_KEYS = ("level", "severity", "lvl", "loglevel", "log.level", "levelname", "log_level", "@l")
+_MESSAGE_KEYS = ("message", "msg", "log", "event", "text", "short_message", "@m", "@mt",
+                 "textPayload")
 _SERVICE_KEYS = ("service", "service.name", "service_name", "app", "application", "component",
                  "container_name")
-_ERROR_KEYS = ("error", "err", "exception", "exc_info", "cause")
+_ERROR_KEYS = ("error", "err", "exception", "exc_info", "cause", "@x")
 _STACK_KEYS = ("stack", "stacktrace", "stack_trace", "traceback", "exception", "exc_info",
-               "error.stack")
+               "error.stack", "@x")
 _STATUS_KEYS = ("status", "status_code", "statusCode", "http.status_code")
 
 _TRACE_LINE = re.compile(
@@ -73,6 +77,7 @@ _PYTHON_END = re.compile(r"[A-Za-z_][\w.]*(?::\s|$)")
 _STACK = re.compile(r"\s*at\s+\S|\s*File \"|Traceback|Caused by|panic:|goroutine |Exception in thread"
                     r"|\s*\.\.\. \d+ (?:more|common)|\s*[\w$.]*(?:Exception|Error)\b|#\d+ "
                     r"|\s+\S+\.(?:go|py|rb|js|ts|rs|php|c|cpp|java):\d+")
+_EXCEPTION = re.compile(r"[\w$]+(?:\.[\w$]+)*(?:Exception|Error)\b")
 _CALL_LINE = re.compile(r"[\w./*()$-]{1,200}\(.{0,300}\)$")  # Go frames have no indent
 _CRI = re.compile(r"\s(?:stdout|stderr) [FP] ?")
 _SYSLOG = re.compile(r"\s(\S+) ([\w./@-]+)(\[\d+\])?: ?")
@@ -88,6 +93,29 @@ _SERVICE_KV = re.compile(r"\b(?:service|app|component)=[\"']?([\w.-]+)")
 # In logfmt, level and service are stored separately, so they need not repeat in the message.
 _LOGFMT_KNOWN = re.compile(r"(?<!\S)(?:level|lvl|severity|service|app|component)=(?:\"[^\"]*\"|\S+)\s*")
 _LOGFMT_MSG = re.compile(r"(?<!\S)(?:msg|message)=(\"?)((?:(?<=\")(?:[^\"\\]|\\.)*|\S*))\1")
+# The part of a Java or Python line before the message: thread, host and logger.
+_CLASS = r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$-]*)+"
+_LOGGER_HEADERS = [re.compile(pattern) for pattern in (
+    r"\[(?P<logger>" + _CLASS + r")\]\s*(?:\([^()]{1,80}\)\s+)?(?P<rest>\S.*)",  # [logger] (thread) message
+    # [thread] [host] LEVEL logger - message, and Spring's: pid --- [thread] logger : message
+    r"(?:\d+\s+---\s+)?(?:\[[^\[\]]{0,80}\]\s*){0,3}(?:(?:" + _UPPER + r")\s+)?(?:\[[^\[\]]{0,80}\]\s*){0,3}"
+    r"(?P<logger>" + _CLASS + r")\s*(?:\[[^\[\]]{0,80}\]\s*)?\s(?:-|:)\s+(?P<rest>\S.*)",
+    r"-\s+(?P<logger>[\w.]+)\s+-\s+(?:" + _UPPER + r")\s+-\s+(?P<rest>\S.*)",  # - logger - LEVEL - message
+    r"(?:\[[^\[\]]{0,80}\]:?\s*)?(?P<rest>\S.*?)\s+\((?P<logger>" + _CLASS + r")\)$",  # [thread]: message (logger)
+)]
+_THREAD = re.compile(r"[\[(][\w .:#/@-]{0,60}?(?:thread|task|exec|pool|worker|scheduler|nio|\bmain\b)"
+                     r"[\w .:#/@-]{0,60}[\])]:?\s+(?=\S)", re.I)
+_SHORT_LEVEL = re.compile(r"\s*\[?(VRB|DBG|INF|WRN|FTL)[\]\s]\s*")
+_SHORT_NAMES = {"VRB": "DEBUG", "DBG": "DEBUG", "INF": "INFO", "WRN": "WARN", "FTL": "FATAL"}
+_RUBY = re.compile(r"\s*#\d+\]\s*")
+_REDIS = re.compile(r"\d+:[A-Z]\s*")
+# java.util.logging writes two lines: time, class and method; then the level and the message.
+_JUL_FIRST = re.compile(r"\w{3} \d{1,2}, \d{4},? \d{1,2}:\d\d:\d\d [AP]M (?P<logger>[\w.$]+)(?: \S+)?$")
+_JUL_SECOND = re.compile(r"(SEVERE|WARNING|INFO|CONFIG|FINE|FINER|FINEST): (.*)")
+_WINDOWS_PARTS = [re.compile(pattern) for pattern in (  # searched one by one, so odd lines stay quick
+    r"<Provider Name=['\"]([^'\"<>]*)", r"<Level>(\d)", r"SystemTime=['\"]([^'\"<>]*)")]
+_WINDOWS_TEXT = re.compile(r"<(?:Data|Message)\b[^<>]*>([^<]+)<")
+_WINDOWS_LEVELS = {"1": "FATAL", "2": "ERROR", "3": "WARN", "5": "DEBUG"}
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _BAD_WORDS = re.compile(
     r"\b(?:error|exception|fail(?:ed|ure)?|fatal|panic|traceback|refused|timed out"
@@ -133,6 +161,8 @@ class FileStats:
     failed: bool = False  # could not be read to the end
     zone: str = "UTC"  # used for the lines counted in assumed_zone
     unclear_zones: tuple[str, ...] = ()
+    assumed_date: int = 0  # lines with only a time of day
+    unclear_dates: int = 0  # lines dated like 05/06/2026
 
     @property
     def skipped(self) -> int:
@@ -271,11 +301,14 @@ class LogReader:
             stats.assumed_zone = times.assumed_zone
             stats.unclear_zones = tuple(sorted(times.unclear_zones))
             stats.zone = str(self.tz)
+            stats.assumed_date, stats.unclear_dates = times.assumed_date, times.unclear_dates
 
     def _read_entries(self, stream, times: TimeParser, stats: FileStats) -> Iterator[Entry]:
         default_service = service_from_path(stats.path)
         current: Entry | None = None
-        lines = _lines(stream)
+        columns: _Columns | None = None  # for files whose header names the columns
+        lines = _records(stream)
+        reported = self._lines
         while True:
             try:
                 item = next(lines, None)
@@ -287,25 +320,34 @@ class LogReader:
                 raise
             if item is None:
                 break
-            line, too_long = item
-            stats.lines += 1
-            self._lines += 1  # across files, so many small ones report progress too
-            if self._on_progress and self._lines % PROGRESS_LINES == 0:
+            line, too_long, count = item
+            stats.lines += count
+            self._lines += count  # across files, so many small ones report progress too
+            if self._on_progress and self._lines // PROGRESS_LINES != reported // PROGRESS_LINES:
                 self._on_progress(stats)
+            reported = self._lines
             if not line or line.isspace() or line.startswith("-- ") and _JOURNAL_NOTE.match(line):
                 continue
             if "\x1b" in line:
                 line = _ANSI.sub("", line)
+            if line[0] == "#" or stats.lines == 1:
+                header = _Columns.named_in(line)
+                if header or _W3C_NOTE.match(line):
+                    columns = header or columns
+                    continue
             try:
-                result = _parse(line, times, default_service, current)
+                result = (columns.parse(line, times, default_service) if columns else None) or _parse(
+                    line, times, default_service, current)
             except Exception:  # one strange line must never stop the scan
                 result = "unreadable"
             if isinstance(result, Entry):
                 if current:
                     stats.entries += 1
                     yield _finish(current)
-                result.path, result.line = stats.path, stats.lines
+                result.path, result.line = stats.path, stats.lines - count + 1
                 current = result
+            elif result is JOINED:
+                stats.attached += 1
             elif result is None or isinstance(result, Attached):
                 stats.attached += 1
                 if len(current.extra) < MAX_EXTRA_LINES:
@@ -369,16 +411,134 @@ class _open_text:
         elif OUTPUT_MARKER.encode() in head[:200]:
             self.stats.problem = "logdetective output, skipped"
             return None
-        return io.TextIOWrapper(raw, encoding=encoding, errors="replace", newline="\n")
+        old_mac = b"\r" in head[:-1] and b"\n" not in head
+        return io.TextIOWrapper(raw, encoding=encoding, errors="replace", newline="\r" if old_mac else "\n")
 
     def __exit__(self, *exc):
         self._file.close()
 
 
-def _lines(stream) -> Iterator[tuple[str, bool]]:
+JOINED = object()  # the line was merged into the entry above
+_W3C_NOTE = re.compile(r"#(?:Software|Version|Date|Start-Date|End-Date|Remark):")
+
+
+class _Columns:
+    """Reads lines whose columns are named in a header: CSV files and web server logs of IIS."""
+
+    def __init__(self, names: list[str], separator: str):
+        self.names, self.separator = names, separator
+
+    @staticmethod
+    def named_in(line: str) -> "_Columns | None":
+        if line.startswith("#Fields:"):
+            return _Columns(line[8:].split(), "")
+        for separator in ",;\t":
+            names = [n.strip().strip("\"'") for n in line.lstrip("\ufeff").split(separator)]
+            lowered = [n.lower() for n in names]
+            if (len(names) > 1 and any(k.lower() in lowered for k in _TIME_KEYS)
+                    and any(k in lowered for k in _MESSAGE_KEYS)):
+                return _Columns([n.lower() for n in names], separator)
+        return None
+
+    def parse(self, line: str, times: TimeParser, service: str):
+        """An entry, or None when the line does not fit the header."""
+        if not self.separator:
+            values = line.split()
+            row = dict(zip(self.names, values))
+            if len(values) != len(self.names) or "time" not in row:
+                return None
+            asked = " ".join(row[k] for k in ("cs-method", "cs-uri-stem", "cs-uri") if k in row)
+            # The W3C format prescribes UTC.
+            row = {"time": f"{row.get('date', '')}T{row['time']}Z", "status": row.get("sc-status", ""),
+                   "message": asked or line}
+        else:
+            values = next(csv.reader([line], delimiter=self.separator), [])
+            if len(values) != len(self.names):
+                return None
+            row = dict(zip(self.names, values))
+        entry = _from_json(row, line, times, service, None, None)
+        return entry if isinstance(entry, Entry) else None
+
+
+_JSON_START = re.compile(r"\ufeff?\s*(?:\[\s*(?:\{|$)|\{\s*$)")
+
+
+def _records(stream) -> Iterator[tuple[str, bool, int]]:
+    """Yield (text, was_cut, number of lines). Usually a line; for JSON that is spread over
+    several lines or packed in one array, an object."""
+    skipped = 0
+    while True:
+        first = stream.readline(MAX_LINE)
+        if first and first.isspace():
+            skipped += 1
+            continue
+        break
+    if skipped:
+        yield "", False, skipped
+    if _JSON_START.match(first[:200].rstrip("\r\n") if len(first) < 200 else first[:200]):
+        yield from _json_objects(stream, first.lstrip("\ufeff"))
+    else:
+        for line, was_cut in _lines(stream, first):
+            yield line, was_cut, 1
+
+
+def _json_objects(stream, text: str) -> Iterator[tuple[str, bool, int]]:
+    decoder, at, more = json.JSONDecoder(), 0, True
+    line_open = not text.endswith("\n")  # does the file end without a line end?
+
+    def read() -> None:
+        nonlocal text, at, more, line_open
+        chunk = stream.read(max(1 << 16, len(text) - at))
+        more = bool(chunk)
+        line_open = not chunk.endswith("\n") if chunk else line_open
+        text, at = text[at:] + chunk, 0
+
+    while True:
+        start = at
+        while at < len(text) and text[at] in " \t\r\n,[]":
+            at += 1
+        passed = text.count("\n", start, at)
+        if passed:
+            yield "", False, passed
+        if at == len(text):
+            if not more:
+                if line_open:
+                    yield "", False, 1
+                return
+            read()
+            continue
+        try:
+            if text[at] != "{":
+                raise json.JSONDecodeError("not an object", text, at)
+            value, end = decoder.raw_decode(text, at)
+        except RecursionError:
+            value, end = None, at + 1
+        except json.JSONDecodeError as exc:
+            unfinished = text[at] == "{" and (exc.pos >= len(text) - 20 or exc.msg.startswith("Unterminated"))
+            following = _NEXT_OBJECT.search(text, at + 1)
+            if more and len(text) - at < MAX_LINE and (unfinished or not following):
+                read()
+                continue
+            # Broken, or no JSON at all: read it as single lines, and go on with the next object.
+            end = following.start() + 1 if following else len(text)
+            if more and not following:  # keep a half-read last line for later
+                end = text.rfind("\n", at) + 1 or end
+            for line in text[at:end].splitlines(keepends=True):
+                yield line.rstrip("\r\n")[:MAX_LINE], len(line) > MAX_LINE, int(line.endswith("\n"))
+            at = end
+            continue
+        yield json.dumps(value, ensure_ascii=False), False, text.count("\n", at, end)
+        at = end
+
+
+_NEXT_OBJECT = re.compile(r"\n\s{0,8}\{")
+
+
+def _lines(stream, first: str = "") -> Iterator[tuple[str, bool]]:
     """Yield (line, was_cut) without holding an endless line in memory."""
     while True:
-        line = stream.readline(MAX_LINE)
+        line = first or stream.readline(MAX_LINE)
+        first = ""
         if not line:
             return
         cut = False
@@ -428,6 +588,16 @@ def _parse(line: str, times: TimeParser, service: str, current: Entry | None):
         if current and _STAMPED_TRACE.match(body):
             return Attached(body)
     if found is None:
+        if line.startswith("<Event"):
+            return _from_windows(line, times, service)
+        second = _JUL_SECOND.match(line) if current and not current.extra else None
+        head = _JUL_FIRST.match(current.raw) if second else None
+        if head:
+            level = {"CONFIG": "INFO", "FINER": "DEBUG", "FINEST": "DEBUG"}.get(second[1]) or _LEVEL_NAMES[second[1]]
+            current.level = level
+            current.message = f"{head['logger'].rsplit('.', 1)[-1]}: {cut(second[2], MAX_TEXT)}"
+            current.raw = cut(f"{current.raw} {line}", MAX_TEXT)
+            return JOINED
         if _TRACE_LINE.match(line) or (current and current.extra and _ends_trace(line, current)):
             return None if current else "stack trace without an entry"
         return "no timestamp"
@@ -453,6 +623,14 @@ def _from_text(prefix: str, rest: str, line: str, ts: float, service: str,
                glog: str | None = None, is_syslog: bool = False) -> Entry:
     rest = cut(rest, MAX_TEXT)
     level = {"I": "INFO", "W": "WARN", "E": "ERROR", "F": "FATAL"}.get(glog or "")
+    if prefix and rest[:3].strip()[:1] == "#":  # Ruby: E, [time #pid] ERROR -- : message
+        ruby = _RUBY.match(rest)
+        if ruby:
+            prefix, rest = "", rest[ruby.end():]
+    if prefix and _REDIS.fullmatch(prefix) and rest[1:2] in ".-*#":
+        level = {".": "DEBUG", "-": "DEBUG", "*": "INFO"}.get(rest[1]) or (
+            "ERROR" if _BAD_WORDS.search(rest) else "WARN")
+        prefix, rest = "", rest[2:]
     rest = rest.lstrip("])\"'>")
     pri = _PRI.match(prefix) if prefix else None
     if pri:
@@ -470,6 +648,9 @@ def _from_text(prefix: str, rest: str, line: str, ts: float, service: str,
         if syslog[2].rstrip(":").upper() not in _LEVEL_NAMES:
             service = syslog[2].rsplit("/", 1)[-1]
             rest = rest[syslog.end():]
+    short = _SHORT_LEVEL.match(rest) if not level else None
+    if short:
+        level, rest = _SHORT_NAMES[short[1]], rest[short.end():]
     first = _LEVEL_FIRST.match(rest)
     if first:
         level = level or _LEVEL_NAMES[first["level"].upper()]
@@ -484,11 +665,43 @@ def _from_text(prefix: str, rest: str, line: str, ts: float, service: str,
         strip = _LEVEL_STRIP.match(rest)
         if strip:
             rest = rest[strip.end():]
+        rest = _without_header(rest)
     prefix = _LEVEL_STRIP.sub("", prefix).strip(" [(\"'|<")
     if prefix.endswith("="):  # logfmt "time=" left behind by the removed timestamp
         prefix = ""
     message = f"{prefix} {rest.strip(' |-:]')}".strip() or "(empty message)"
     return Entry(ts, level, service, message, cut(line, MAX_TEXT), "", 0)
+
+
+def _without_header(rest: str) -> str:
+    """Drop thread and host, and shorten the logger to its class. Otherwise the same message counts
+    as a new one for every thread that logs it."""
+    text = rest.strip()
+    if "." in text or " - " in text:
+        head = text[:HEADER_CHARS]
+        for pattern in _LOGGER_HEADERS[:3 if len(text) > len(head) else 4]:
+            match = pattern.match(head)
+            if match:
+                rest = match["rest"] + text[len(head):]
+                return f"{match['logger'].rsplit('.', 1)[-1]}: {rest}"
+    if text[:1] in ("[", "("):
+        thread = _THREAD.match(text)
+        if thread:
+            return text[thread.end():]
+    return rest
+
+
+def _from_windows(line: str, times: TimeParser, service: str):
+    """One event of the Windows event log, exported as XML."""
+    line = cut(line, MAX_TEXT)
+    source, level, written = (part.search(line) for part in _WINDOWS_PARTS)
+    ts = times.value(written[1]) if written else None
+    if ts is None:
+        return "no timestamp"
+    message = " ".join(" ".join(_WINDOWS_TEXT.findall(line)).split()) or "(empty message)"
+    return Entry(ts, _WINDOWS_LEVELS.get(level[1] if level else "", "INFO"),
+                 (html.unescape(source[1]) if source else "") or service,
+                 cut(html.unescape(message), MAX_TEXT), line, "", 0)
 
 
 def _text_level(prefix: str, rest: str) -> str:
@@ -525,6 +738,8 @@ def _from_container(body: str, line: str, ts: float | None, times, service, curr
         return Attached(body)
     inner = times.find(body)
     if inner:
+        if current and inner[1] == 0 and _STAMPED_TRACE.match(body[inner[2] + 1:]):
+            return Attached(body[inner[2] + 1:])
         return _from_text(body[:inner[1]], body[inner[2]:], body, inner[0], service, *inner[3:])
     if ts is None:
         return "no timestamp"
@@ -592,7 +807,7 @@ def _from_json(data, line: str, times: TimeParser, service: str, current, fallba
         message = f"{message} status={status}"
 
     raw_level = _pick(data, _LEVEL_KEYS)
-    level = _json_level(raw_level)
+    level = _json_level(raw_level) if raw_level is not None or "@t" not in data else "INFO"  # Serilog omits it
     if level == "UNKNOWN" and status:
         level = "ERROR" if 500 <= status < 600 else "WARN" if 400 <= status < 500 else "INFO"
     named = _pick(data, _SERVICE_KEYS)
@@ -611,7 +826,13 @@ def _from_journal(data: dict, times: TimeParser, current: Entry | None):
     ts = int(data["__REALTIME_TIMESTAMP"]) / 1e6
     service = service_of(data)
     first, *extra = _ANSI.sub("", message_of(data)).strip("\r\n").split("\n")
-    above = current if current and current.service == service else None
+    # A stack trace that was printed line by line arrives at once.
+    above = current if current and current.service == service and 0 <= ts - current.ts < 0.5 else None
+    priority = str(data.get("PRIORITY", ""))
+    if above and priority in tuple("0123") and above.level not in ERROR_LEVELS:
+        above = None  # an error of its own, not the rest of a harmless message
+    if above and _EXCEPTION.match(first) and _EXCEPTION.match(above.message):
+        above = None  # two errors in quick succession
     assumed = times.assumed_zone, set(times.unclear_zones), times.assumed_year
     entry = _from_container(first or "(empty message)", first, ts, times, service, above)
     # The journal's own time is exact, whatever time the message repeats.
@@ -623,7 +844,6 @@ def _from_journal(data: dict, times: TimeParser, current: Entry | None):
     entry.raw = cut(f"{service}[{pid}]: {first}" if pid else f"{service}: {first}", MAX_TEXT)
     entry.extra += [cut(line, MAX_EXTRA_LINE) for line in extra[:MAX_EXTRA_LINES]]
     entry.extra_dropped += max(0, len(extra) - MAX_EXTRA_LINES)
-    priority = str(data.get("PRIORITY", ""))
     if priority in tuple("01234567"):
         level = _json_level(int(priority))
         # systemd files everything a program prints under "info", so there the text decides.

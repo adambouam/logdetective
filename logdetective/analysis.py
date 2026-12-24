@@ -236,8 +236,11 @@ def _find_spikes(a: _Scale, min_excess: int) -> list[tuple[int, int]]:
 
 def _describe(timeline, a: Analysis, errors, words, start, end, scale: _Scale, lookback) -> Spike:
     step = timeline.width
+    # A new kind of error marks the start only if it goes on to be part of the spike. Taking an
+    # unrelated one would make the real cause look as if it came too late.
     new_errors = sorted((p.first, p.service) for p in timeline.patterns.values()
-                        if p.is_error and start - RAMP - step <= p.first < end)
+                        if p.is_error and start - RAMP - step <= p.first < end
+                        and _sum(p.buckets, start, end) >= 3)
     # The first trickle of errors may lie just before the step that counts as the spike.
     ramp = start - min(scale.width, RAMP)
     onset, exact = _exact(errors, _onset(errors, ramp, end, scale.baseline / scale.width), step,
@@ -309,12 +312,19 @@ def _rank(timeline, spike: Spike, words, lookback, grace) -> list[Suspect]:
         firsts.setdefault(pattern.service, []).append(pattern.first)
     for times in firsts.values():
         times.sort()
+    seen_first: dict[str, float] = {}
+    for pattern in timeline.patterns.values():
+        key = _said(pattern.template)
+        seen_first[key] = min(pattern.first, seen_first.get(key, pattern.first))
     window = spike.onset - lookback
     latest = spike.onset + spike.onset_step + grace
 
     suspects = []
     for p in timeline.patterns.values():
         if p.is_overflow:
+            continue
+        # An error that another part of the system has long been logging is not news.
+        if p.is_error and seen_first[_said(p.template)] < min(window, p.first):
             continue
         options = []
         if window <= p.first <= latest:
@@ -326,6 +336,15 @@ def _rank(timeline, spike: Spike, words, lookback, grace) -> list[Suspect]:
             suspects.append(max(options, key=lambda s: (s.score, -s.first)))
     suspects.sort(key=lambda s: (-s.score, s.first, s.pattern.id))
     return suspects[:MAX_SUSPECTS]
+
+
+_EXCEPTION = re.compile(r"\b[\w$]+(?:\.[\w$]+)+(?:Exception|Error)\b")
+_COMPONENT = re.compile(r"^[\w$]+: ")
+
+
+def _said(template: str) -> str:
+    """What is said, no matter which class says it."""
+    return _COMPONENT.sub("", template, count=1)
 
 
 def _score(p: Pattern, wording: Wording | None, spike: Spike, words, firsts, window,
@@ -400,6 +419,7 @@ def _usual_new_patterns(firsts: list[float], window: float, lookback: float) -> 
 
 
 def _change_words(template: str) -> tuple[float, list[str]]:
+    template = _EXCEPTION.sub(" ", template)  # "deployment" in the name of a class is no deployment
     words = [w.lower() for w in _WORD.findall(template)]
     strong = [w for w in words if _CHANGE.fullmatch(w)]
     if strong:

@@ -73,13 +73,21 @@ def file_remarks(stats: FileStats) -> str:
 
 def zone_note(stats: list[FileStats]) -> str:
     """Wrong zones shift whole files against each other, so say what was assumed."""
+    notes = []
+    undated = [s for s in stats if s.assumed_date and s.entries]
+    if undated:
+        notes.append(f"{len(undated)} of {len(stats)} files have times without a date, read as the day "
+                     "the file was last changed.")
+    if any(s.unclear_dates and s.entries for s in stats):
+        notes.append("Some dates such as 05/06/2026 can mean May or June. Check the period above.")
     files = [s for s in stats if s.assumed_zone and s.entries]
     if not files:
-        return ""
+        return " ".join(notes)
     names = sorted({z for s in files for z in s.unclear_zones})
-    return (f"{len(files)} of {len(stats)} files have times without a "
+    notes.append(f"{len(files)} of {len(stats)} files have times without a "
             + (f"clear zone ({', '.join(names)})" if names else "zone")
             + f", read as {files[0].zone}. --tz changes that.")
+    return " ".join(notes)
 
 
 def count_errors(timeline: Timeline) -> int:
@@ -190,6 +198,8 @@ def terminal_summary(timeline: Timeline, analysis: Analysis, stats: list[FileSta
         for rank, s in enumerate(spike.suspects[:3], 1):
             head = f"  {rank}. [{s.score}] {s.pattern.level} {clean(s.pattern.service, 40)}: "
             out.append(head + clean(s.template, max(40, width - len(head))))
+            if "<" in s.template:  # the real values often say it all
+                out.append(f"     e.g. {clean(s.sample.text.splitlines()[0], max(200, width))}")
             out.append(f"     {clean('; '.join(s.reasons[:3]))}")
     return "\n".join(out)
 

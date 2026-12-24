@@ -118,11 +118,13 @@ rest is still analysed), 2 wrong usage or nothing to read.
 
 - JSON lines and plain text, also mixed in one file, plain or gzipped. Docker and Kubernetes
   wrappers, logfmt, syslog, and Apache or nginx logs work as well.
-- Timestamps: ISO 8601, syslog, Apache/nginx, `10 Mar 2026`, glog, and Unix time.
+- Also JSON arrays and JSON spread over several lines, CSV with a header line, IIS, Redis, Rails,
+  Serilog, `java.util.logging`, and Windows events exported as XML.
+- Timestamps: ISO 8601, syslog, Apache/nginx, `10 Mar 2026`, `20.12.2026`, `12/20/2026 9:15 AM`, glog,
+  and Unix time. When a file never shows whether `05/06/2026` is May or June, or gives only a time of
+  day, the summary says what was assumed.
 - Stack traces are attached to the entry above them.
 - Lines without a usable timestamp are skipped, counted, and listed by reason.
-
-Dates such as `03/04/2026` are not read, because day and month cannot be told apart.
 
 ## How it ranks suspects
 

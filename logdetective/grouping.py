@@ -29,6 +29,7 @@ _SWITCH = re.compile(r"\d[A-Za-z]|[A-Za-z]\d")
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
 _NUMBERS = re.compile(r"<N>(?:[.,]<N>)+")
 _HEX = re.compile(r"0[xX][0-9a-fA-F]+|[0-9a-fA-F]{12,}")
+_LETTER_HEX = re.compile(r"\b(?:[A-Za-z_]+-)?[a-f]{10,}\b")  # an ID that happens to have no digit
 _HIDE = str.maketrans("0123456789", "".join(chr(0xE000 + i) for i in range(10)))
 _SHOW = {0xE000 + i: str(i) for i in range(10)}
 
@@ -65,6 +66,7 @@ def mask(message: str) -> str:
                   or "code" in lowered or "returned" in lowered)
     if has_status:
         text = _STATUS.sub(lambda m: m[1] + m[2].translate(_HIDE), text)
+    text = _LETTER_HEX.sub("<ID>", text)
     text = _WITH_DIGIT.sub(_mask_word, text)
     text = _NUMBERS.sub("<N>", text)
     return text.translate(_SHOW) if has_status else text
