@@ -167,6 +167,16 @@ A high score is a lead to check, not proof.
 python3 -m unittest        # the full test suite, nothing to install
 ```
 
+The tests also write one known outage in about 40 log formats, in damaged files, and in text that is
+hardly a log, and check that its cause is found in each (`tests/test_generated_logs.py`). To test
+another format, add a line to `FORMATS` in `tests/generate_logs.py`.
+
+```sh
+python3 -m tests.check_logs --seed 7                   # the same check with other random logs
+python3 -m tests.generate_logs --suite test-logs       # keep the logs, to look at them
+python3 -m tests.generate_logs --size-mb 500           # one big log, to measure speed
+```
+
 | File | Job |
 |---|---|
 | `reader.py`, `timestamps.py` | files to entries |

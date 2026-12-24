@@ -7,3 +7,5 @@ dist/
 logdetective-demo/
 logdetective-report.html
 logdetective-case.md
+/application.log
+/test-logs/
