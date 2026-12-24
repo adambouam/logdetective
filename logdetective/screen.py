@@ -43,14 +43,14 @@ STYLE = Style.from_dict({
     "strong": "bold", "dim": "ansibrightblack", "good": "ansigreen", "warn": "ansiyellow",
     "bad": "ansired", "code": "ansicyan", "quote": "ansibrightblack", "accent": "ansicyan bold",
     "border": "ansibrightblack", "selected": "bold", "button": "", "button.selected": "reverse bold",
-    "hat": "#005faf", "bark": "#005fd7", "cut": "#0087d7", "eye": "bold", "mouth": "bold",
+    "hat": "#005faf", "bark": "#005fd7", "cut": "#0087d7", "note": "#0087d7", "eye": "bold", "mouth": "bold",
     # The light is the terminal's own text color, so it shows on dark and light backgrounds.
     "shine": "#005fd7", "shine.near": "#5fafff", "shine.peak": "noinherit bold",
 })
 # For terminals that cannot show Unicode.
 ASCII = str.maketrans({"\u256d": "+", "\u256e": "+", "\u2570": "+", "\u256f": "+", "\u2500": "-",
                        "\u2502": "|", "\u276f": ">", "\u2191": "^", "\u2193": "v", "\u00b7": "-",
-                       "\u252c": "+", "\u2534": "+", "\u2580": "=", "\u25a0": "o", "\u25ce": "@", "\u25bd": "v", "\u2026": "...",
+                       "\u252c": "+", "\u2534": "+", "\u2580": "=", "\u25a0": "o", "\u25ce": "@", "\u25bd": "v", "\u266a": "*", "\u2026": "...",
                        **dict(zip("\u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588", "_..::==#"))})
 PASTE = re.compile(r"\[Pasted (?:[\d,]+ lines|1 line) #(\d+)\]")
 MENU_ROWS = 10
@@ -199,7 +199,7 @@ class OutputPane(UIControl):
 
     def create_content(self, width: int, height: int) -> UIContent:
         since = self.screen.since_opening()
-        rows = [self.screen.fit(fun.face(row, since)) for row in self.screen.visible_rows(width, height)]
+        rows = [self.screen.fit(fun.face(row, self.screen.move, since)) for row in self.screen.visible_rows(width, height)]
         return UIContent(lambda i: rows[i], line_count=len(rows), show_cursor=False)
 
     def mouse_handler(self, event):
@@ -219,6 +219,7 @@ class Screen:
         self.status = ""
         self.verb = ""  # shines in front of the status
         self._verb_since = 0.0
+        self.move: list[fun.Look] = []  # how The Log greets this time
         self._opened = 0.0  # when The Log began to greet, or 0
         self._ticking = False
 
@@ -275,7 +276,7 @@ class Screen:
         self.app.invalidate()
 
     def greet(self) -> None:
-        self._opened = time.monotonic()
+        self.move, self._opened = fun.any_move(), time.monotonic()
         self.in_window_thread(self._start_ticking)
 
     def ready(self) -> None:
@@ -317,7 +318,7 @@ class Screen:
         """Redraw regularly, but only while something moves."""
         pause = 0.2 if over_ssh() else 0.1
         try:
-            while self.verb or 0 <= self.since_opening() <= fun.opening_seconds():
+            while self.verb or 0 <= self.since_opening() <= fun.move_seconds(self.move):
                 self.app.invalidate()
                 await asyncio.sleep(pause)
             self.app.invalidate()

@@ -7,21 +7,42 @@ from __future__ import annotations
 
 import os
 import random
+from dataclasses import dataclass
 from pathlib import Path
 
-# The Log. The styles "class:eye" and "class:mouth" mark what `face` may change.
-HAT, BARK, CUT, EYE, MOUTH = "class:hat", "class:bark", "class:cut", "class:eye", "class:mouth"
+# The Log. The styles also tell `face` which parts can move.
+HAT, BARK, CUT, EYE, MOUTH, NOTE = ("class:hat", "class:bark", "class:cut", "class:eye", "class:mouth",
+                                    "class:note")
 MASCOT = [
     [(HAT, "    ▄████▄     ")],
     [(HAT, "  ▀▀▀▀▀▀▀▀▀▀   ")],
     [(BARK, " ╭──────────┬"), (CUT, "─╮")],
-    [(BARK, " │  "), (EYE, "■"), ("", "  "), (EYE, "■"), (BARK, "  ~ │"), (CUT, "◎│")],
+    [(BARK, " │  "), (EYE, "■"), ("", "  "), (EYE, "■"), (BARK, "  "), (NOTE, "~"), (BARK, " │"), (CUT, "◎│")],
     [(BARK, " ╰────"), (MOUTH, "─"), (BARK, "─────┴"), (CUT, "─╯")],
 ]
 MASCOT_WIDTH = 15
 
-# When the window opens: look, blink, look, smile, and then rest for good. Seconds, eyes, mouth.
-OPENING = [(1.0, "■", "─"), (0.15, "─", "─"), (0.7, "■", "─"), (1.8, "^", "▽")]
+
+@dataclass(frozen=True)
+class Look:
+    seconds: float
+    left: str = "■"
+    right: str = "■"
+    mouth: str = "─"
+    hat: int = 0  # columns the hat is moved to the right
+    note: str = "~"
+
+
+# When the window opens, The Log makes one of these moves and then rests for good.
+WAIT = Look(1.0)
+MOVES = {
+    "wink": [WAIT, Look(0.5, right="─")],
+    "smile": [WAIT, Look(1.8, "^", "^", "▽")],
+    "hat tip": [WAIT, Look(0.2, hat=1), Look(0.9, hat=2), Look(0.2, hat=1)],
+    "yawn": [Look(1.0, "─", "─"), Look(1.2, "─", "─", "o"), Look(0.5, "─", "─")],
+    "whistle": [WAIT, Look(0.5, mouth="o", note="♪"), Look(0.3, mouth="o", note=" "),
+                Look(0.5, mouth="o", note="♪"), Look(0.3, mouth="o", note=" "), Look(0.6, mouth="o", note="♪")],
+}
 
 READING = ["Dusting for fingerprints", "Collecting evidence", "Interviewing the logs", "Canvassing the scene",
            "Checking alibis", "Following the paper trail", "Reading between the lines"]
@@ -32,19 +53,35 @@ SHINE_SPEED = 8  # letters per second
 SHINE_PAUSE = 8  # letters' worth of rest between two passes
 
 
-def opening_seconds() -> float:
-    return sum(seconds for seconds, *_ in OPENING)
+def any_move() -> list[Look]:
+    return random.choice(list(MOVES.values()))
 
 
-def face(line: list, elapsed: float) -> list:
-    """The line with the eyes and mouth The Log has this long after the window opened."""
-    if elapsed < 0 or not any(f[0] in (EYE, MOUTH) for f in line):
+def move_seconds(move: list[Look]) -> float:
+    return sum(look.seconds for look in move)
+
+
+def face(line: list, move: list[Look], elapsed: float) -> list:
+    """The line of the drawing as it looks this long after the move began."""
+    if elapsed < 0 or not any(f[0] in (EYE, MOUTH, HAT, NOTE) for f in line):
         return line
-    for seconds, eye, mouth in OPENING:
-        if elapsed < seconds:
-            return [(f[0], {EYE: eye, MOUTH: mouth}.get(f[0], f[1]), *f[2:]) for f in line]
-        elapsed -= seconds
-    return line
+    for look in move:
+        if elapsed < look.seconds:
+            break
+        elapsed -= look.seconds
+    else:
+        return line
+    eyes = iter((look.left, look.right))
+    out = []
+    for style, text, *rest in line:
+        if style == EYE:
+            text = next(eyes)
+        elif style == HAT and look.hat:
+            text = " " * look.hat + text[:-look.hat]
+        else:
+            text = {MOUTH: look.mouth, NOTE: look.note}.get(style, text)
+        out.append((style, text, *rest))
+    return out
 
 
 def reading_verb(first: int, elapsed: float) -> str:

@@ -25,11 +25,12 @@ from prompt_toolkit.utils import get_cwidth  # noqa: E402
 from logdetective import fun  # noqa: E402
 from logdetective.demo import generate  # noqa: E402
 from logdetective.interactive import Shell  # noqa: E402
-from logdetective.screen import Menu, option, wrap  # noqa: E402
+from logdetective.screen import ASCII, Menu, option, wrap  # noqa: E402
 from logdetective.session import Investigation  # noqa: E402
 from tests.helpers import Terminal, TempDirTest  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
+MOVES = fun.MOVES
 UP, DOWN, RIGHT, LEFT = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"
 ENTER, TAB, CTRL_C, CTRL_D, BACKSPACE = "\r", "\t", "\x03", "\x04", "\x7f"
 ESC, PAGE_UP, PAGE_DOWN, HOME, END = "\x1b", "\x1b[5~", "\x1b[6~", "\x1b[H", "\x1b[F"
@@ -96,6 +97,9 @@ class SessionTest(TempDirTest):
                                                 "LOCALAPPDATA": str(self.dir / "data")})
         settings.start()  # never read or change what the user chose with /fun
         self.addCleanup(settings.stop)
+        still = mock.patch.object(fun, "MOVES", {"none": []})  # no test may depend on a random move
+        still.start()
+        self.addCleanup(still.stop)
         self.opened = []
 
     def play(self, *keys, paths=(), encoding="utf-8", columns=100, rows=40, colors=None):
@@ -342,14 +346,29 @@ class Playful(SessionTest):
         self.assertGreaterEqual(sum(peak(t / 10) is not None for t in range(40)), 24)  # over 2 seconds of light
 
     def test_the_drawing_keeps_its_shape(self):
-        for moment in (-1, 0, 1.1, 1.5, 3, 99):
-            rows = ["".join(t for _, t in fun.face(row, moment)) for row in fun.MASCOT]
-            self.assertEqual({get_cwidth(r) for r in rows}, {fun.MASCOT_WIDTH}, rows)
-        self.assertEqual(fun.face(fun.MASCOT[3], 99), fun.MASCOT[3])
+        for name, move in MOVES.items():
+            seen = set()
+            for tenth in range(-1, 60):
+                drawn = [fun.face(row, move, tenth / 10) for row in fun.MASCOT]
+                rows = ["".join(t for _, t in row) for row in drawn]
+                self.assertEqual({get_cwidth(r) for r in rows}, {fun.MASCOT_WIDTH}, rows)
+                self.assertEqual([r.count(c) for r, c in zip(rows, "\u2588\u2580")], [4, 10])  # the whole hat
+                seen.add("\n".join(rows))
+                "".join(rows).translate(ASCII).encode("ascii")  # terminals without Unicode show it too
+            self.assertGreater(len(seen), 1, name)
+            self.assertEqual(drawn, fun.MASCOT, name)  # at rest again
+            self.assertLess(fun.move_seconds(move), 4)
+
+    def test_a_wink_closes_one_eye_only(self):
+        self.assertEqual("".join(t for _, t in fun.face(fun.MASCOT[3], MOVES["wink"], 1.2))[:9], " \u2502  \u25a0  \u2500 ")
+
+    def test_every_move_gets_its_turn(self):
+        with mock.patch.object(fun, "MOVES", MOVES):
+            self.assertEqual(len({id(fun.any_move()) for _ in range(300)}), len(MOVES))
         self.assertLessEqual(max(map(len, [*fun.READING, fun.RANKING, fun.TRACING])), 26)
 
     def faces(self, **options):
-        with mock.patch.object(fun, "OPENING", [(0.6, "\u25a0", "\u2500"), (0.6, "^", "\u25bd")]):
+        with mock.patch.object(fun, "MOVES", {"smile": [fun.Look(0.6), fun.Look(0.6, "^", "^", "\u25bd")]}):
             self.play("a", lambda: time.sleep(0.7), "b", lambda: time.sleep(0.8), "c", **options)
         return [s.split("\n")[3][:16] for s in self.screens[1:4]]
 
@@ -434,9 +453,6 @@ class FullWindow(SessionTest):
 
     def test_long_results_start_at_the_top_and_scroll(self):
         wheel_up, wheel_down = "\x1b[<64;5;5M", "\x1b[<65;5;5M"
-        still = mock.patch.object(fun, "OPENING", [])
-        still.start()
-        self.addCleanup(still.stop)
         self.play("/help", ENTER, END, PAGE_UP, HOME, wheel_down, wheel_up, paths=self.demo_logs(), rows=24)
         loaded, _, start, end, up, home, down, back = self.screens
         self.assertTrue(start.startswith("\u276f /help"), start)

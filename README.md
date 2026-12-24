@@ -52,7 +52,7 @@ What probably caused spike 1?
 - **Copying:** `/copy` copies the last result. To select text yourself, hold Shift while dragging (in
   most terminals), or type `/mouse` to turn the mouse off.
 
-- **The Log**, the mascot, greets you when the window opens, and the words shine during a scan.
+- **The Log**, the mascot, greets you with a random move when the window opens, and the words shine during a scan.
   `/fun` turns that off, and is remembered. Nothing moves in terminals without color.
 
 `logdetective -i logs/` opens the session with files already loaded. Most follow-ups are instant.
