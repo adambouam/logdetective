@@ -18,9 +18,11 @@ load_toolkit()
 
 from prompt_toolkit.data_structures import Size  # noqa: E402
 from prompt_toolkit.input import create_pipe_input  # noqa: E402
+from prompt_toolkit.output import ColorDepth  # noqa: E402
 from prompt_toolkit.output.vt100 import Vt100_Output  # noqa: E402
 from prompt_toolkit.utils import get_cwidth  # noqa: E402
 
+from logdetective import fun  # noqa: E402
 from logdetective.demo import generate  # noqa: E402
 from logdetective.interactive import Shell  # noqa: E402
 from logdetective.screen import Menu, option, wrap  # noqa: E402
@@ -90,15 +92,19 @@ class SessionTest(TempDirTest):
         previous = os.getcwd()
         os.chdir(self.dir)
         self.addCleanup(os.chdir, previous)
+        settings = mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(self.dir / "data"),
+                                                "LOCALAPPDATA": str(self.dir / "data")})
+        settings.start()  # never read or change what the user chose with /fun
+        self.addCleanup(settings.stop)
         self.opened = []
 
-    def play(self, *keys, paths=(), encoding="utf-8", columns=100, rows=40):
+    def play(self, *keys, paths=(), encoding="utf-8", columns=100, rows=40, colors=None):
         """Press the keys one after the other, each once the last one has had its effect.
         Returns all results, everything that was on the screen, and what is left after closing."""
         raw = io.BytesIO()
         stream = io.TextIOWrapper(raw, encoding=encoding, errors="replace", write_through=True)
         output = Vt100_Output(stream, lambda: Size(rows=rows, columns=columns), term="xterm",
-                              enable_cpr=False)
+                              enable_cpr=False, default_color_depth=colors)
         self.terminal, self.screens, self.copied = Terminal(rows, columns), [], []
         problems, read = [], 0
 
@@ -322,6 +328,90 @@ class Mistakes(SessionTest):
         self.play(ENTER, "/help", ENTER, paths=["logs"], columns=30)
 
 
+class Playful(SessionTest):
+    def test_the_light_passes_slowly_and_changes_no_letter(self):
+        def peak(seconds):
+            at = 0
+            for style, text in fun.shine("Collecting evidence", seconds):
+                if style == "class:shine.peak":
+                    return at
+                at += len(text)
+        for tenth in range(200):
+            self.assertEqual("".join(t for _, t in fun.shine("Collecting evidence", tenth / 10)), "Collecting evidence")
+        self.assertLess(peak(1), peak(1.5))
+        self.assertGreaterEqual(sum(peak(t / 10) is not None for t in range(40)), 24)  # over 2 seconds of light
+
+    def test_the_drawing_keeps_its_shape(self):
+        for moment in (-1, 0, 1.1, 1.5, 3, 99):
+            rows = ["".join(t for _, t in fun.face(row, moment)) for row in fun.MASCOT]
+            self.assertEqual({get_cwidth(r) for r in rows}, {fun.MASCOT_WIDTH}, rows)
+        self.assertEqual(fun.face(fun.MASCOT[3], 99), fun.MASCOT[3])
+        self.assertLessEqual(max(map(len, [*fun.READING, fun.RANKING, fun.TRACING])), 26)
+
+    def faces(self, **options):
+        with mock.patch.object(fun, "OPENING", [(0.6, "\u25a0", "\u2500"), (0.6, "^", "\u25bd")]):
+            self.play("a", lambda: time.sleep(0.7), "b", lambda: time.sleep(0.8), "c", **options)
+        return [s.split("\n")[3][:16] for s in self.screens[1:4]]
+
+    def test_it_smiles_once_and_rests(self):
+        first, then, last = self.faces()
+        self.assertIn("\u25a0  \u25a0", first)
+        self.assertIn("^  ^", then)
+        self.assertEqual(last, first)
+        self.assertFalse(self.shell.screen._ticking)
+        self.assertEqual(len(set(self.faces(colors=ColorDepth.DEPTH_1_BIT))), 1)
+
+    def test_other_terminals(self):
+        self.play(encoding="ascii")
+        self.assertIn("|  o  o  ~ |@|", self.screens[0])
+        self.assertNotIn("?", self.screens[0])
+        self.play(columns=50)
+        self.assertNotIn("\u25a0", self.screens[0])
+        self.assertIn("logdetective", self.screens[0])
+        for columns in (78, 80):
+            self.play(columns=columns)
+            rows = self.screens[0].split("\n")
+            self.assertTrue(rows[4].endswith("all on this computer."), rows[4])
+            self.assertEqual(rows[5], "")
+
+    def scan(self, *keys):
+        """What the bottom row shows during a scan, in the order it was shown."""
+        seen, before = [], Investigation.add
+        def slow(case, paths, sources):
+            for _ in range(8):
+                time.sleep(0.1)
+                case.on_progress(mock.Mock(path="logs/orders.log", lines=1_204_000))
+                seen.append(self.shell.screen._status_line())
+            return before(case, paths, sources)
+        with mock.patch.object(Investigation, "add", slow):
+            self.play(*keys, "logs", ENTER)
+        return seen, ["".join(t for _, t in row) for row in seen]
+
+    def test_words_shine_next_to_the_real_numbers(self):
+        self.demo_logs()
+        rows, texts = self.scan()
+        self.assertRegex(texts[0], r"^  (%s)\u2026  logs/orders.log: 1,204,000 lines, \ds \(Ctrl" % "|".join(fun.READING))
+        self.assertGreater(len({str(row) for row in rows}), 4)  # the light moves
+        self.assertEqual(self.shell.screen.verb, "")
+        self.assertFalse(self.shell.screen._ticking)
+
+    def test_it_can_be_turned_off_and_that_is_remembered(self):
+        self.demo_logs()
+        text = self.play("/fun", ENTER, "/fun maybe", ENTER)
+        self.assertIn("Strictly business", text)
+        self.assertIn("Type /fun on or /fun off", text)
+        _, texts = self.scan()
+        self.assertNotIn("\u25a0", self.screens[0])
+        self.assertTrue(texts[0].startswith("  Reading logs/orders.log: 1,204,000 lines"), texts[0])
+        self.play("/fun on", ENTER)
+        self.play()
+        self.assertIn("\u25a0  \u25a0", self.screens[0])
+
+    def test_a_choice_that_cannot_be_saved(self):
+        self.write("data", "a file where the folder should be")
+        self.assertIn("could not be saved", self.play("/fun off", ENTER))
+
+
 class FullWindow(SessionTest):
     def bar(self, screen):
         """Row of the input box, which must never move."""
@@ -344,6 +434,9 @@ class FullWindow(SessionTest):
 
     def test_long_results_start_at_the_top_and_scroll(self):
         wheel_up, wheel_down = "\x1b[<64;5;5M", "\x1b[<65;5;5M"
+        still = mock.patch.object(fun, "OPENING", [])
+        still.start()
+        self.addCleanup(still.stop)
         self.play("/help", ENTER, END, PAGE_UP, HOME, wheel_down, wheel_up, paths=self.demo_logs(), rows=24)
         loaded, _, start, end, up, home, down, back = self.screens
         self.assertTrue(start.startswith("\u276f /help"), start)
@@ -449,7 +542,8 @@ class RealTerminal(TempDirTest):
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
         process = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, cwd=self.dir,
                                    start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),
-                                   env={**os.environ, "TERM": "xterm-256color", "LANG": "C.UTF-8", **environment})
+                                   env={**os.environ, "TERM": "xterm-256color", "LANG": "C.UTF-8",
+                                        "XDG_DATA_HOME": str(self.dir), **environment})
         os.close(slave)
         self.addCleanup(os.close, master)
         self.addCleanup(process.kill)

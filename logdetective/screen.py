@@ -7,6 +7,7 @@ The window runs in the main thread and only draws and reads keys. Commands run i
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import os
 import queue
@@ -14,6 +15,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -28,9 +30,11 @@ from prompt_toolkit.layout import (ConditionalContainer, Dimension, HSplit, Layo
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.processors import AfterInput
 from prompt_toolkit.mouse_events import MouseEventType
+from prompt_toolkit.output import ColorDepth
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 
+from logdetective import fun
 from logdetective.hints import over_ssh
 from logdetective.report import clean
 from logdetective.session import Line
@@ -39,10 +43,14 @@ STYLE = Style.from_dict({
     "strong": "bold", "dim": "ansibrightblack", "good": "ansigreen", "warn": "ansiyellow",
     "bad": "ansired", "code": "ansicyan", "quote": "ansibrightblack", "accent": "ansicyan bold",
     "border": "ansibrightblack", "selected": "bold", "button": "", "button.selected": "reverse bold",
+    "hat": "#af875f", "bark": "#875f00", "cut": "#d7af87", "eye": "bold", "mouth": "bold",
+    # The light is the terminal's own text color, so it shows on dark and light backgrounds.
+    "shine": "#af875f", "shine.near": "#d7af5f", "shine.peak": "noinherit bold",
 })
 # For terminals that cannot show Unicode.
 ASCII = str.maketrans({"\u256d": "+", "\u256e": "+", "\u2570": "+", "\u256f": "+", "\u2500": "-",
                        "\u2502": "|", "\u276f": ">", "\u2191": "^", "\u2193": "v", "\u00b7": "-",
+                       "\u252c": "+", "\u2534": "+", "\u2580": "=", "\u25a0": "o", "\u25ce": "@", "\u25bd": "v", "\u2026": "...",
                        **dict(zip("\u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588", "_..::==#"))})
 PASTE = re.compile(r"\[Pasted (?:[\d,]+ lines|1 line) #(\d+)\]")
 MENU_ROWS = 10
@@ -190,7 +198,8 @@ class OutputPane(UIControl):
         self.screen = screen
 
     def create_content(self, width: int, height: int) -> UIContent:
-        rows = self.screen.visible_rows(width, height)
+        since = self.screen.since_opening()
+        rows = [self.screen.fit(fun.face(row, since)) for row in self.screen.visible_rows(width, height)]
         return UIContent(lambda i: rows[i], line_count=len(rows), show_cursor=False)
 
     def mouse_handler(self, event):
@@ -208,6 +217,10 @@ class Screen:
         self.stop = False  # the user wants the scan to end
         self.leaving = False
         self.status = ""
+        self.verb = ""  # shines in front of the status
+        self._verb_since = 0.0
+        self._opened = 0.0  # when The Log began to greet, or 0
+        self._ticking = False
 
         self._lock = threading.Lock()
         self._lines: list[Line] = []
@@ -253,9 +266,17 @@ class Screen:
             lines = self._lines[self._result_start + 1:]
         return "\n".join("".join(text for _, text in line).rstrip() for line in lines).strip("\n")
 
-    def show_status(self, text: str) -> None:
+    def show_status(self, text: str, verb: str = "") -> None:
+        if verb != self.verb:
+            self.verb, self._verb_since = verb, time.monotonic()
         self.status = text
+        if verb:
+            self.in_window_thread(self._start_ticking)
         self.app.invalidate()
+
+    def greet(self) -> None:
+        self._opened = time.monotonic()
+        self.in_window_thread(self._start_ticking)
 
     def ready(self) -> None:
         self.busy = False
@@ -277,6 +298,31 @@ class Screen:
             self.output.write_raw(f"\x1b]52;c;{code}\x07")
             self.output.flush()
         self.in_window_thread(send)
+
+    # ------------------------------------------------------------ motion
+
+    @property
+    def can_move(self) -> bool:
+        return self.app.color_depth != ColorDepth.DEPTH_1_BIT  # also when NO_COLOR is set
+
+    def since_opening(self) -> float:
+        return time.monotonic() - self._opened if self._opened and self.can_move else -1
+
+    def _start_ticking(self) -> None:
+        if not self._ticking and self.can_move:
+            self._ticking = True
+            self.app.create_background_task(self._tick())
+
+    async def _tick(self) -> None:
+        """Redraw regularly, but only while something moves."""
+        pause = 0.2 if over_ssh() else 0.1
+        try:
+            while self.verb or 0 <= self.since_opening() <= fun.opening_seconds():
+                self.app.invalidate()
+                await asyncio.sleep(pause)
+            self.app.invalidate()
+        finally:
+            self._ticking = False
 
     # ------------------------------------------------------------ drawing
 
@@ -333,6 +379,12 @@ class Screen:
         if self.leaving:
             return [("class:warn", "  Press Ctrl+C again to leave")]
         if self.status:
+            if self.verb:
+                verb = self.verb + "\u2026"
+                since = time.monotonic() - self._verb_since if self.can_move else -1
+                shown = fun.shine(verb, since) if since >= 0 else [("class:shine", verb)]
+                return self.fit([("", "  "), *shown,
+                                 ("", "  " + clean(self.status, max(10, self.width - len(verb) - 7)))])
             return self.fit([("class:accent", "  " + clean(self.status, max(10, self.width - 3)))])
         left = "\u2191\u2193 choose  Enter confirm  Esc back  / commands"
         right = clean(self.shell.summary, max(10, self.width - 4))
@@ -383,7 +435,7 @@ class Screen:
     def _interrupt(self) -> None:
         if self.scanning and not self.stop:
             self.stop = True
-            self.status = "Stopping..."
+            self.status, self.verb = "Stopping...", ""
         elif self.buffer.text:
             self.buffer.reset()
         elif self.leaving:

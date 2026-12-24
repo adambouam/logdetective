@@ -21,7 +21,7 @@ from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.output import create_output
 
-from logdetective import __version__, hints, journal
+from logdetective import __version__, fun, hints, journal
 from logdetective.analysis import Suspect
 from logdetective.report import OutputError, clean
 from logdetective.screen import (MENU_ROWS, PASTE, STYLE, Menu, Option, Screen, copy_to_clipboard,
@@ -57,6 +57,8 @@ class Shell:
         self.open_file = open_file or open_in_browser
         self.copy_text = copy_text or copy_to_clipboard
         self.mouse = True
+        self.fun = fun.wanted()
+        self._first_verb = 0
         self.pastes: dict[int, str] = {}
         self._paste_count = 0
         self._outdated = False  # set when the data changed, so earlier menus no longer fit
@@ -89,6 +91,7 @@ class Shell:
             Command("demo", "", "Try it on sample logs with a known cause", self.cmd_demo),
             Command("copy", "", "Copy the last result to the clipboard", self.cmd_copy),
             Command("mouse", "", "Turn the mouse off to select text, or on again", self.cmd_mouse),
+            Command("fun", "", "Turn the mascot and the shining words off, or on again", self.cmd_fun),
             Command("help", "", "Show all commands", self.cmd_help),
             Command("exit", "", "Leave", self.cmd_exit),
         )}
@@ -122,6 +125,8 @@ class Shell:
         try:
             self.menu = self.home()
             self.banner()
+            if self.fun:
+                self.screen.greet()
             if paths or sources:
                 self.echo(" ".join(filter(None, [title, *paths])))
                 self._perform(lambda: self.load(lambda: self.case.add(paths, sources)))
@@ -267,10 +272,18 @@ class Shell:
         self.print([[("class:accent", "\u276f "), ("class:strong", clean(text, 500))]])
 
     def banner(self) -> None:
+        columns = self.output.get_size().columns
+        if self.fun and columns >= 78:
+            texts = [[], [("class:strong", f"logdetective {__version__}")],
+                     [("", "Finds what caused an outage in your logs.")],
+                     [("", "Drop a file or folder, paste logs, or type / for commands.")],
+                     [("class:dim", "Not an AI: commands and text search, all on this computer.")]]
+            self.print([[*art, ("", "   "), *text] for art, text in zip(fun.MASCOT, texts)])
+            return
         rows = [f"logdetective {__version__}", "Finds what caused an outage in your logs.",
                 "Drop a file or folder here, paste log lines, or type / for commands.",
                 "This is not an AI: it runs commands and searches text, all on this computer."]
-        width = min(max(map(len, rows)) + 4, max(20, self.output.get_size().columns - 1))
+        width = min(max(map(len, rows)) + 4, max(20, columns - 1))
         border = "class:border"
         self.print([[(border, "\u256d" + "\u2500" * (width - 2) + "\u256e")]]
                    + [[(border, "\u2502 "), ("class:strong" if i == 0 else "",
@@ -311,11 +324,14 @@ class Shell:
         return self.cmd_suspects("")
 
     @contextmanager
-    def _scanning(self):
-        """While this runs, Ctrl+C stops the scan at its next progress report."""
+    def _scanning(self, verb: str = ""):
+        """While this runs, Ctrl+C stops the scan at its next progress report. The verb is shown
+        in place of the usual ones."""
+        self._verb, self._first_verb = verb, fun.any_verb()
+        self.case.on_analysis = lambda: self._show_progress("", fun.RANKING)
         self.screen.stop = False
         self.screen.scanning = True
-        self.screen.show_status("Reading...")
+        self._show_progress("")
         try:
             yield
         finally:
@@ -327,8 +343,15 @@ class Shell:
             raise Stopped
         time.sleep(0.001)  # whatever the scan does, the window gets a turn here
         seconds = time.monotonic() - self._scan_started
-        self.screen.show_status(f"Reading {clean(self.case._hide(stats.path), max(20, self.width - 50))}: "
-                                f"{stats.lines:,} lines, {seconds:.0f}s (Ctrl+C stops)")
+        name = clean(self.case._hide(stats.path), max(12, self.width - (76 if self.fun else 50)))
+        self._show_progress(f"{name}: {stats.lines:,} lines, {seconds:.0f}s (Ctrl+C stops)")
+
+    def _show_progress(self, text: str, verb: str = "") -> None:
+        if self.fun:
+            verb = verb or self._verb or fun.reading_verb(self._first_verb, time.monotonic() - self._scan_started)
+            self.screen.show_status(text or " ", verb)
+        else:
+            self.screen.show_status(f"Reading {text}" if text else "Working..." if verb else "Reading...")
 
     def main_buttons(self) -> list[Option]:
         buttons = []
@@ -443,7 +466,7 @@ class Shell:
         self.case.on_progress = self._progress
         self._scan_started = time.monotonic()
         try:
-            with self._scanning():
+            with self._scanning(fun.TRACING):
                 found, dropped = self.case.trace(trace_id)
         except Stopped:
             self.say("Search stopped.")
@@ -539,7 +562,8 @@ class Shell:
         self._outdated = True
         self.screen.clear()
         self.banner()
-        self.say("Started over. Drop a file or folder here.")
+        self.say("Case closed. Drop a file or folder to open a new one." if self.fun else
+                 "Started over. Drop a file or folder here.")
         return self.home()
 
     def cmd_demo(self, _: str) -> Menu | None:
@@ -567,6 +591,14 @@ class Shell:
                  "to select text." if self.mouse else
                  "The mouse is off: drag to select text, and scroll with PgUp and PgDn. "
                  "/mouse turns it on again.")
+
+    def cmd_fun(self, choice: str) -> None:
+        if choice.lower() not in ("", "on", "off"):
+            raise ValueError("Type /fun on or /fun off.")
+        self.fun = choice.lower() == "on" if choice else not self.fun
+        stored = fun.remember(self.fun)
+        self.say(("The Log is back on duty." if self.fun else "Strictly business from now on. /fun brings The Log back.")
+                 + ("" if stored else " This could not be saved, so it lasts until you leave."))
 
     def cmd_help(self, _: str) -> None:
         self.print([[("class:strong", "Drop or paste"), ("", " a file, folder or log lines to add them. "

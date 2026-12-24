@@ -64,6 +64,7 @@ class Investigation:
         self.reset_filters()
 
     _pasted = 0
+    on_analysis = None  # called when all is read and the search for causes begins
 
     def _forget_results(self) -> None:
         self.stats: list[FileStats] = []
@@ -149,6 +150,8 @@ class Investigation:
                 reader.stats[-1].problem = "stopped before the end"
         finally:  # whatever happened, the numbers must match what is in the timeline
             self.stats += reader.stats
+            if self.on_analysis:
+                self.on_analysis()
             self.analyse()
         return messages
 
