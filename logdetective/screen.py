@@ -43,7 +43,7 @@ STYLE = Style.from_dict({
     "strong": "bold", "dim": "ansibrightblack", "good": "ansigreen", "warn": "ansiyellow",
     "bad": "ansired", "code": "ansicyan", "quote": "ansibrightblack", "accent": "ansicyan bold",
     "border": "ansibrightblack", "selected": "bold", "button": "", "button.selected": "reverse bold",
-    "hat": "#0000d7", "bark": "#005fd7", "cut": "#0087d7", "eye": "bold", "mouth": "bold",
+    "hat": "#005faf", "bark": "#005fd7", "cut": "#0087d7", "eye": "bold", "mouth": "bold",
     # The light is the terminal's own text color, so it shows on dark and light backgrounds.
     "shine": "#005fd7", "shine.near": "#5fafff", "shine.peak": "noinherit bold",
 })
