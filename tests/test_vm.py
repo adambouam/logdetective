@@ -307,7 +307,7 @@ exec env -i HOME="$home" SHELL=/bin/bash PATH="$(cat "$home/path")" sh -c "cd; $
         tools.mkdir()
         for name in ("sh env uname ls ldd cat grep sed tar gzip mkdir mktemp rm mv cp dirname basename "
                      "chmod sleep").split():
-            os.symlink(shutil.which(name), tools / name)
+            os.symlink(shutil.which(name, path="/usr/bin:/bin"), tools / name)
         home = self.machine("bare", str(tools))
         # Stands in for uv: "installs" a link to this Python, plus the link with a local path that
         # the real one adds and that must not be sent.

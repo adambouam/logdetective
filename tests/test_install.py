@@ -46,7 +46,7 @@ class LinuxInstaller(unittest.TestCase):
         tools = self.home / "bin"  # everything the script needs, except Python and a downloader
         tools.mkdir()
         for name in ("sh", "dirname", "basename", "mkdir", "mktemp", "rm", "grep", "cat", "sed"):
-            os.symlink(shutil.which(name), tools / name)
+            os.symlink(shutil.which(name, path="/usr/bin:/bin"), tools / name)
         failed = self.run_installer(path=str(tools))
         self.assertEqual(failed.returncode, 1)
         self.assertIn("could not get Python", failed.stderr)
