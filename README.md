@@ -1,0 +1,179 @@
+# logdetective
+
+Finds what caused an outage by reading your log files. It merges all files into one timeline,
+spots error spikes, and ranks the new messages that appeared just before each spike.
+
+Everything runs on your computer: no AI, no network calls, and logs are only ever read.
+
+## Install
+
+```sh
+git clone https://github.com/adambouam/logdetective.git && cd logdetective
+```
+
+From the project folder:
+
+| System | Command |
+|---|---|
+| Linux, WSL | `./install.sh` |
+| Windows | double-click `install.bat`, or run `.\install.bat` |
+
+No admin rights are needed. The installer uses Python 3.11 or newer if you have it. Otherwise it
+downloads a private copy with [uv](https://docs.astral.sh/uv) that only logdetective uses. It then
+checks itself with the demo and adds the `logdetective` command to your PATH.
+
+Run it again to update. To remove everything: `./install.sh --uninstall` or
+`.\install.bat -Uninstall`.
+
+To skip installing, run `python3 -m logdetective` in this folder. `pipx install .` works too.
+
+## Interactive mode
+
+Run `logdetective` with nothing after it. It takes the whole terminal window. Your earlier commands
+are back when you leave, followed by a short summary and the files you saved. Drop a file or folder
+into the window, or paste log lines, and pick what to look at next:
+
+```
+What probably caused spike 1?
+> 1. [75] INFO  payments: configuration reloaded file=<PATH> db.pool.max=<N> previous=<N>
+  2. [74] WARN  payments: waiting for a free database connection <*> queue=<N>
+  3. [65] ERROR payments: timeout acquiring database connection from pool <*> waited_ms=<N>
+  [ Errors ]  [ Trace a request ]  [ Open report ]  [ Save case file ]
+```
+
+- **Keys:** arrows choose, Enter confirms, Tab completes, Esc goes back, Ctrl+D leaves. Ctrl+C stops
+  a scan and keeps what was read so far.
+- **Text** that is not a path or a command searches the patterns. This is a text search, not an AI.
+- **Commands** start with `/`, and a unique beginning is enough: `/tr req-8f3a21bc`. `/help` lists
+  them all. Useful ones: `/service payments`, `/level warn`, `/time 10:10-10:20`, `/reset`.
+- **More files** join the same timeline. `/new` starts over.
+- **Scrolling:** the mouse wheel, PgUp and PgDn, or Home and End. The input box stays where it is,
+  also during a scan.
+- **Copying:** `/copy` copies the last result. To select text yourself, hold Shift while dragging (in
+  most terminals), or type `/mouse` to turn the mouse off.
+
+`logdetective -i logs/` opens the session with files already loaded. Most follow-ups are instant.
+Tracing an ID reads the files again, because only counts and samples stay in memory.
+
+Copying a file in Explorer and pressing Ctrl+V does nothing in most terminals. Drag the file in, or
+paste its path. Windows paths also work in WSL.
+
+## On a VM or server
+
+Install it over SSH from this folder. The VM needs neither internet nor root: if it has no Python
+3.11+, your computer downloads one and sends it along (Linux on x86-64 or ARM64).
+
+```sh
+./install.sh --to me@vm1 me@vm2               # needs Linux or WSL on your side too
+ssh -t me@vm1 '~/.local/bin/logdetective'
+./install.sh --uninstall --to me@vm1 me@vm2
+```
+
+For a port or key, use an entry in `~/.ssh/config`, or `LOGDETECTIVE_SSH="ssh -p 2222 -i key"`.
+
+- **System journal:** the *System journal* button, `/journal 2h`, or `logdetective --journal 2h`. It
+  runs `journalctl`, which only reads, and keeps the real severity and unit names.
+- **Piped logs:** add `-i -` to open them in the window.
+  ```sh
+  docker logs -t shop 2>&1 | logdetective
+  kubectl logs --timestamps deploy/shop | logdetective -i -
+  journalctl -o json --since yesterday | logdetective
+  ```
+- **Protected logs:** if some logs may not be read, it shows the `sudo` command and the group that help.
+- **Reports:** over SSH it shows the `scp` command that copies a saved report to your computer.
+  `/copy` goes to your own clipboard if your terminal allows it.
+
+## Use in scripts
+
+```sh
+logdetective demo                             # try it on sample logs with a known cause
+logdetective /var/log/myapp                   # a folder
+logdetective api.log worker.log.gz "old/*.log"
+logdetective logs/ --trace req-8f3a21bc       # follow one request through all files
+logdetective logs/ --case-file                # also write a Markdown summary to share
+```
+
+It prints a short summary and writes `logdetective-report.html`, a single file that works offline.
+The report has a timeline, a pattern table with sample lines, and filters for service, level, time
+and text. Drag across a chart to zoom in.
+
+| Option | Meaning |
+|---|---|
+| `--journal [PERIOD]` | also read the systemd journal: `30m`, `2h`, `7d` or `boot` (default 24h) |
+| `-i`, `--interactive` | open the interactive mode with these files |
+| `--html FILE`, `--no-html` | choose the report's name, or skip it |
+| `--case-file [FILE.md]` | write a Markdown summary of under 200 lines |
+| `--trace ID` | only show the entries that mention this ID |
+| `--tz ZONE` | zone for timestamps that name none, such as `+02:00` (default: UTC) |
+| `--lookback MINUTES` | how long before a spike to look for causes (default: 15) |
+| `--no-mask` | show secrets on screen and in the HTML report |
+
+Exit codes: 0 done, 1 trace ID not found, or a file is missing or could not be read or written (the
+rest is still analysed), 2 wrong usage or nothing to read.
+
+## What it reads
+
+- JSON lines and plain text, also mixed in one file, plain or gzipped. Docker and Kubernetes
+  wrappers, logfmt, syslog, and Apache or nginx logs work as well.
+- Timestamps: ISO 8601, syslog, Apache/nginx, `10 Mar 2026`, glog, and Unix time.
+- Stack traces are attached to the entry above them.
+- Lines without a usable timestamp are skipped, counted, and listed by reason.
+
+Dates such as `03/04/2026` are not read, because day and month cannot be told apart.
+
+## How it ranks suspects
+
+1. **Group.** Numbers, IDs, IPs, paths and secrets are masked, then similar messages are merged into
+   patterns (after the Drain algorithm).
+2. **Find spikes.** Errors per time slot are compared with the median; long logs are also searched in
+   slots of 5 and 10 minutes, so a short outage in a month of logs still shows. A spike must be clearly above
+   the normal variation, and errors must also be a larger share of all entries.
+3. **Rank.** Every pattern first seen shortly before a spike gets up to 100 points:
+
+| Points | Reason |
+|---|---|
+| 25 | appeared shortly before the errors rose |
+| 20 | mentions a change or limit (deploy, config, restart, disk full, ...) |
+| 15 | the service rarely logs anything new |
+| 15 | is an error or warning |
+| 15 | shares rare words with the errors |
+| 10 | comes from a failing service, above all the first one |
+
+A high score is a lead to check, not proof.
+
+## Limits
+
+- Only **new** messages, or new wordings of known ones, become suspects. If a harmful config reload
+  differs from yesterday's only in numbers, IDs or paths, it is in the pattern table but not in the
+  ranking. The same goes for words that change all the time (more than 12 variants).
+- Times without a zone are read as UTC, and so are ambiguous names such as IST or BST. The summary
+  says so; `--tz` changes it.
+- A cause that was never logged, or lies before the first log line, cannot be found.
+- Masking is best effort. It knows common forms of passwords, tokens, keys, e-mails and IPs.
+  Read a case file before you share it.
+- Speed was about 39,000 lines (4.6 MB) per second on the development machine, so roughly 4 minutes
+  per GB. Memory use depends on the number of patterns, not on file size.
+- Beyond 5,000 patterns, further new messages are counted together, and the report says so. The same
+  goes for more than 500 services.
+
+## Develop
+
+```sh
+python3 -m unittest        # the full test suite, nothing to install
+```
+
+| File | Job |
+|---|---|
+| `reader.py`, `timestamps.py` | files to entries |
+| `grouping.py`, `redact.py` | masking and patterns |
+| `timeline.py` | counts per pattern and time slot |
+| `analysis.py`, `trace.py` | spikes, suspects, request tracing |
+| `journal.py`, `hints.py` | the systemd journal; advice for protected logs and remote machines |
+| `report.py`, `template.html` | terminal, HTML and Markdown output |
+| `session.py`, `interactive.py`, `screen.py` | interactive mode: its logic, its commands, and its window |
+| `demo.py` | sample logs with a known cause |
+
+The interactive mode uses [prompt_toolkit](https://github.com/prompt-toolkit/python-prompt-toolkit)
+(BSD license) and [wcwidth](https://github.com/jquast/wcwidth) (MIT license). Both are pure Python
+and are bundled in `vendor/` as the original wheels from PyPI, so installing does not download them.
+Everything else uses only the standard library.

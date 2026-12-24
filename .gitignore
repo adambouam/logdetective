@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.venv/
+logdetective-demo/
+logdetective-report.html
+logdetective-case.md

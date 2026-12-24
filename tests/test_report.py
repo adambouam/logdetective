@@ -1,0 +1,248 @@
+import contextlib
+import gzip
+import io
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from unittest import mock
+
+from logdetective.cli import main
+from logdetective.reader import OUTPUT_MARKER
+from tests.helpers import TempDirTest
+
+ROOT = Path(__file__).resolve().parent.parent
+HOSTILE = '</script><script>alert(1)</script><img src=x onerror=alert(2)><!--'
+SECRETS = {"bob@example.com": "mail bob@example.com", "hunter2": "password=hunter2",
+           "abc.def.ghi": "Authorization: Bearer abc.def.ghi", "10.20.30.40": "peer 10.20.30.40",
+           "s3cr3t": "db postgres://app:s3cr3t@db/x"}
+
+
+class CliTest(TempDirTest):
+    def setUp(self):
+        super().setUp()
+        previous = os.getcwd()
+        os.chdir(self.dir)
+        self.addCleanup(os.chdir, previous)
+
+    def run_cli(self, *args):
+        """Return (exit code, stdout, stderr)."""
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:  # without an input of its own, a test could wait for whatever runs the tests
+                with open(os.devnull) as nothing, mock.patch.object(sys, "stdin", nothing):
+                    code = main([str(a) for a in args])
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def outage_log(self, message="lock {} stuck", name="app/web.log"):
+        lines = [f"2026-03-10 09:{m:02d}:{s:02d} INFO request {m * s} ok"
+                 for m in range(60) for s in range(0, 60, 6)]
+        lines += [f"2026-03-10 09:40:{s:02d} ERROR {message.format(s)}" for s in range(60)]
+        lines += ["2026-03-10 09:38:10 WARN config reloaded " + message.format(0)]
+        return self.write(name, "\n".join(lines) + "\nbroken line\n")
+
+    def report_data(self, name="logdetective-report.html"):
+        html = Path(name).read_text()
+        return json.loads(re.search(r'id="data">(.*?)</script>', html, re.S)[1]), html
+
+
+class Html(CliTest):
+    def test_report_is_self_contained_and_complete(self):
+        self.outage_log()
+        code, out, _ = self.run_cli("app")
+        self.assertEqual(code, 0)
+        data, html = self.report_data()
+        self.assertEqual(re.findall(r'(?:src|href)\s*=\s*["\'][^"\']+', html), [])
+        self.assertNotRegex(html, r"@import|url\(|fetch\(|XMLHttpRequest|innerHTML|insertAdjacent")
+        self.assertIn("default-src 'none'", html)
+        self.assertEqual(data["skipped"], 1)
+        self.assertEqual(sum(n for _, _, b in data["groups"] for _, n in b), data["entries"])
+        self.assertEqual(sum(p["count"] for p in data["patterns"]), data["entries"])
+        self.assertTrue(all(p["samples"] for p in data["patterns"]))
+        top = data["spikes"][0]["suspects"][0]["pattern"]
+        self.assertIn("config reloaded", next(p["template"] for p in data["patterns"] if p["id"] == top))
+
+    def test_log_content_cannot_become_markup(self):
+        self.outage_log(HOSTILE + " {}")
+        self.write("app/" + ("<b>x.log" if os.name != "nt" else "x.log"), f'{{"ts":"2026-03-10T09:00:00Z","service":"{HOSTILE}","msg":"m"}}\n')
+        self.run_cli("app")
+        data, html = self.report_data()
+        self.assertEqual(html.count("<script"), 2)
+        self.assertEqual(html.count("</script>"), 2)
+        self.assertNotIn("<img", html)
+        self.assertNotIn("<b>x", html)
+        self.assertIn(HOSTILE, data["services"])
+
+    def test_secrets_are_masked_unless_asked_otherwise(self):
+        self.outage_log(" ".join(SECRETS.values()) + " {}")
+        _, out, _ = self.run_cli("app", "--case-file")
+        case = Path("logdetective-case.md").read_text()
+        _, html = self.report_data()
+        for secret in SECRETS:
+            for name, text in (("html", html), ("terminal", out), ("case", case)):
+                with self.subTest(secret, where=name):
+                    self.assertNotIn(secret, text)
+        self.run_cli("app", "--case-file", "--no-mask")
+        case, (_, html) = Path("logdetective-case.md").read_text(), self.report_data()
+        for secret in SECRETS:
+            self.assertIn(secret, html)
+            self.assertNotIn(secret, case)
+
+
+class CaseFile(CliTest):
+    def test_under_200_lines_even_for_messy_input(self):
+        rows = []
+        for hour in range(8):
+            rows += [f"2026-03-10 {hour:02d}:{m:02d}:00 INFO ok" for m in range(60)]
+            for kind in range(12):
+                name = "abcdefghijkl"[kind] * 5
+                rows += [f"2026-03-10 {hour:02d}:30:{s:02d} ERROR {name}{'xyzuvwqr'[hour]} fault" for s in range(9)]
+        for i in range(60):
+            self.write(f"logs/s{i}/file{i}.log", "\n".join(rows if i < 4 else rows[:3]) + "\nbad\n")
+        self.run_cli("logs", "--case-file", "out.md")
+        text = Path("out.md").read_text()
+        self.assertLess(len(text.splitlines()), 200)
+        self.assertGreater(text.count("## Spike"), 1)
+
+    def test_markdown_cannot_be_broken_by_log_content(self):
+        self.outage_log("`x` <img src=y> \n# fake {}".replace("\n", " "))
+        self.run_cli("app", "--case-file")
+        for line in Path("logdetective-case.md").read_text().splitlines()[1:]:
+            self.assertNotIn("<img", re.sub(r"`[^`]*`", "", line))
+
+
+    def test_a_secret_cannot_open_the_code_span(self):
+        evil = "<img src=http://evil/x> [open](http://evil) login failed {} token=abc"
+        self.outage_log(evil)
+        self.write("app/evil.log", '{"ts":"2026-03-10T09:38:20Z","level":"error","service":"[a](http://b)",'
+                                   '"msg":"%s"}\n' % evil)
+        self.run_cli("app", "--case-file")
+        text = Path("logdetective-case.md").read_text()
+        self.assertNotIn("abc", text)
+        for line in text.splitlines()[1:]:
+            self.assertEqual(line.count("`") % 2, 0, line)
+            self.assertNotRegex(re.sub(r"`[^`]*`", "", line), r"<img|(?<!\\)\]\(")
+
+
+class SecretsEverywhere(CliTest):
+    def test_service_names_paths_and_multi_line_secrets(self):
+        lines = "".join(f'{{"ts":"2026-03-10T09:{m:02d}:00Z","level":"error","service":"bob@example.com",'
+                        f'"msg":"req-77 down"}}\n' for m in range(20))
+        lines += ("2026-03-10 09:30:00 ERROR app=10.1.2.3 req-77 bad key\n  -----BEGIN PRIVATE KEY-----\n"
+                  "  MIIabcSECRETBODY\n  password:\n  correcthorse\nbroken\n")
+        self.write("logs/amy@example.com password=hunter/x.log", lines)
+        outputs = [str(self.run_cli("logs", "--case-file")), str(self.run_cli("logs", "--trace", "req-77")),
+                   Path("logdetective-report.html").read_text(), Path("logdetective-case.md").read_text()]
+        for text in outputs:
+            for secret in ("bob@", "amy@", "hunter", "10.1.2.3", "SECRETBODY", "horse"):
+                self.assertNotIn(secret, text)
+
+
+class CommandLine(CliTest):
+    def test_unread_files_show_in_the_exit_code(self):
+        self.outage_log()
+        self.assertEqual(self.run_cli("app")[0], 0)
+        self.assertEqual(self.run_cli("app", "missing.log")[0], 1)
+        self.write("app/cut.log.gz", gzip.compress(b"2026-03-10 09:00:00 INFO x\n" * 999)[:-20])
+        code, out, _ = self.run_cli("app")
+        self.assertEqual(code, 1)
+        self.assertIn("Spike 1", out)
+
+    def test_trace_refuses_output_files(self):
+        self.outage_log()
+        for flag in ("--case-file", "--html=x.html"):
+            code, _, err = self.run_cli("app", "--trace", "x", flag)
+            self.assertEqual(code, 2)
+            self.assertIn("cannot be combined", err)
+
+    def test_an_assumed_zone_is_mentioned(self):
+        self.write("a.log", "2026-03-10 09:00:00 IST INFO x\n")
+        self.assertIn("clear zone (IST), read as UTC", self.run_cli("a.log")[1])
+        self.write("a.log", "2026-03-10 09:00:00Z INFO x\n")
+        self.assertNotIn("zone", self.run_cli("a.log")[1])
+
+    def test_never_overwrites_a_log(self):
+        log = self.outage_log()
+        before = log.read_bytes()
+        targets = [("--html", log), (f"--case-file={log}",)]
+        if os.name != "nt":  # Windows wants administrator rights for links
+            os.symlink(log, "link.html")
+            targets.append(("--html", "link.html"))
+        for args in targets:
+            with self.subTest(args):
+                code, _, err = self.run_cli("app", *args)
+                self.assertEqual(code, 2)
+                self.assertIn("not a logdetective report", err)
+        self.assertEqual(log.read_bytes(), before)
+
+    def test_case_file_flag_does_not_swallow_the_log_path(self):
+        log = self.outage_log()
+        code, out, _ = self.run_cli("--case-file", log)
+        self.assertEqual(code, 0)
+        self.assertTrue(Path("logdetective-case.md").exists())
+
+    def test_rescan_ignores_own_output(self):
+        self.outage_log()
+        first = self.run_cli(".", "--case-file")[1]
+        second = self.run_cli(".", "--case-file")[1]
+        self.assertEqual(first.splitlines()[0], second.splitlines()[0])
+
+    def test_wrong_usage_and_empty_input(self):
+        self.write("empty.log", "")
+        self.write("words.log", "just words\n" * 5)
+        for args, expected in (((), 2), (("missing.log",), 2), (("empty.log",), 2), (("words.log",), 2),
+                               (("words.log", "--tz", "Nowhere/X"), 2), (("words.log", "--lookback", "-1"), 2)):
+            with self.subTest(args):
+                self.assertEqual(self.run_cli(*args)[0], expected)
+        self.assertIn("5 skipped", self.run_cli("words.log")[1])
+
+    def test_terminal_output_has_no_escape_codes(self):
+        self.outage_log("evil \x1b]0;title\x07 \x9b31m \u202e {}")
+        out = self.run_cli("app")[1]
+        self.assertNotRegex(out, "[\x00-\x09\x0b-\x1f\x7f-\x9f\u202e]")
+
+    def test_trace(self):
+        self.write("a.log", "2026-03-10 09:00:00 INFO req=abc-1 start password=hunter2\n")
+        self.write("b.log", '{"ts":"2026-03-10T09:00:01Z","msg":"end","id":"abc-1","service":"b"}\n')
+        code, out, _ = self.run_cli("*.log", "--trace", "abc-1")
+        self.assertEqual(code, 0)
+        self.assertLess(out.index("start"), out.index("end"))
+        self.assertNotIn("hunter2", out)
+        self.assertEqual(self.run_cli("*.log", "--trace", "nope")[0], 1)
+        self.assertFalse(Path("logdetective-report.html").exists())
+
+    def test_no_network_is_used(self):
+        self.outage_log()
+        with mock.patch.object(socket, "socket", side_effect=AssertionError("network used")):
+            self.assertEqual(self.run_cli("app", "--case-file")[0], 0)
+
+
+class DemoCommand(CliTest):
+    def test_demo_finds_its_cause_and_can_run_again(self):
+        for _ in range(2):
+            code, out, _ = self.run_cli("demo")
+            self.assertEqual(code, 0)
+            self.assertRegex(out, r"ranked it number [123]\.")
+        html, case = (Path("logdetective-demo", n).read_text() for n in ("report.html", "case-file.md"))
+        for text in (html, case):
+            self.assertIn(OUTPUT_MARKER, text)
+            self.assertNotIn("demo-pass-1", text)
+            self.assertNotIn("demo-session", text)
+            self.assertNotIn("@example.com", text)
+
+    def test_demo_does_not_touch_a_folder_it_did_not_make(self):
+        self.write("logdetective-demo/logs/gateway.log", "mine")
+        code, _, err = self.run_cli("demo")
+        self.assertEqual(code, 2)
+        self.assertEqual(Path("logdetective-demo/logs/gateway.log").read_text(), "mine")
+
+    def test_runs_as_a_module(self):
+        result = subprocess.run([sys.executable, "-m", "logdetective", "--version"], cwd=ROOT,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("logdetective 1", result.stdout)

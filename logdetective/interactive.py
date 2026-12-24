@@ -1,0 +1,665 @@
+"""The interactive mode: what each command does. The window itself is in screen.py."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from prompt_toolkit import print_formatted_text
+from prompt_toolkit.completion import Completer, Completion, PathCompleter
+from prompt_toolkit.document import Document
+from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.history import InMemoryHistory
+from prompt_toolkit.output import create_output
+
+from logdetective import __version__, hints, journal
+from logdetective.analysis import Suspect
+from logdetective.report import OutputError, clean
+from logdetective.screen import (MENU_ROWS, PASTE, STYLE, Menu, Option, Screen, copy_to_clipboard,
+                                 option)
+from logdetective.session import (Investigation, Line, Stopped, level_piece, looks_like_log,
+                                  looks_like_path, plural, split_paths)
+from logdetective.timeline import Pattern
+from logdetective.timestamps import format_utc, parse_tz
+
+REPORT_NAME, CASE_NAME, DEMO_NAME = ("logdetective-report.html", "logdetective-case.md",
+                                     "logdetective-demo")
+MAX_LISTED = 200
+
+
+@dataclass
+class Command:
+    name: str
+    argument: str
+    help: str
+    run: Callable[[str], "Menu | None"]
+
+
+class Quit(Exception):
+    pass
+
+
+class Shell:
+    """Reads what the user enters, runs it, prints the result and offers the next menu."""
+
+    def __init__(self, case: Investigation, input=None, output=None, open_file=None, copy_text=None):
+        self.case = case
+        self.output = output or create_output(stdout=sys.stdout)
+        self.open_file = open_file or open_in_browser
+        self.copy_text = copy_text or copy_to_clipboard
+        self.mouse = True
+        self.pastes: dict[int, str] = {}
+        self._paste_count = 0
+        self._outdated = False  # set when the data changed, so earlier menus no longer fit
+        self.menu = Menu()
+        self.previous: list[Menu] = []
+        self.waiting_for_id = False
+        self.summary = ""  # what is loaded, for the status line
+        self.saved: list[Path] = []
+        self._copyable = ""
+        self._crash: BaseException | None = None
+        self.screen = Screen(self, input, self.output, ShellCompleter(self), InMemoryHistory())
+        self.commands = {c.name: c for c in (
+            Command("scan", "PATH", "Load a file, folder or glob", self.cmd_scan),
+            Command("journal", "[PERIOD]", "Load the system journal, such as 2h, 7d or boot", self.cmd_journal),
+            Command("suspects", "", "What probably caused the outage", self.cmd_suspects),
+            Command("errors", "", "Most frequent errors", lambda _: self.list_patterns(True)),
+            Command("patterns", "", "All message patterns", lambda _: self.list_patterns(False)),
+            Command("trace", "ID", "Follow one request through all files", self.cmd_trace),
+            Command("service", "NAME", "Show one service only", self.cmd_service),
+            Command("level", "NAME", "Show one level only", self.cmd_level),
+            Command("time", "FROM-TO", "Show a time range, such as 10:10-10:20 or spike", self.cmd_time),
+            Command("reset", "", "Remove all filters", self.cmd_reset),
+            Command("report", "[FILE]", "Write the HTML report and open it", self.cmd_report),
+            Command("case", "[FILE.md]", "Save a Markdown summary to share", self.cmd_case),
+            Command("files", "", "Files read and lines skipped", self.cmd_files),
+            Command("lookback", "MINUTES", "How long before a spike to look for causes", self.cmd_lookback),
+            Command("tz", "ZONE", "Zone of timestamps that name none, such as +02:00", self.cmd_tz),
+            Command("reload", "", "Read all files again", self.cmd_reload),
+            Command("new", "", "Forget everything and start over", self.cmd_new),
+            Command("demo", "", "Try it on sample logs with a known cause", self.cmd_demo),
+            Command("copy", "", "Copy the last result to the clipboard", self.cmd_copy),
+            Command("mouse", "", "Turn the mouse off to select text, or on again", self.cmd_mouse),
+            Command("help", "", "Show all commands", self.cmd_help),
+            Command("exit", "", "Leave", self.cmd_exit),
+        )}
+
+    # ------------------------------------------------------------ main loop
+
+    def run(self, paths: list[str] = (), sources: list = (), title: str = "") -> int:
+        """Show the window until the user leaves. Commands run in a thread of their own. `sources`
+        are read at the start like the paths, and `title` says what they are."""
+        worker = threading.Thread(target=self._work, args=(list(paths), list(sources), title), daemon=True)
+        # With Python's normal 5 ms, a scan that reads files can keep the window waiting for
+        # seconds: every read restarts the time after which it must let the other thread run.
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(0.0005)
+        try:
+            self.screen.app.run(pre_run=worker.start)
+        except EOFError:  # the terminal is gone
+            pass
+        finally:
+            self.screen.stop = True
+            self.screen.events.put(("quit", None))
+            worker.join(timeout=3)
+            sys.setswitchinterval(interval)
+        if self._crash:
+            raise self._crash
+        if not worker.is_alive():
+            self.farewell()
+        return 0
+
+    def _work(self, paths: list[str], sources: list, title: str) -> None:
+        try:
+            self.menu = self.home()
+            self.banner()
+            if paths or sources:
+                self.echo(" ".join(filter(None, [title, *paths])))
+                self._perform(lambda: self.load(lambda: self.case.add(paths, sources)))
+            while True:
+                self.summary = self.describe()
+                self.screen.ready()
+                kind, value = self.screen.events.get()
+                if kind == "quit":
+                    break
+                if kind == "back":
+                    self.waiting_for_id = False
+                    if self.previous:
+                        self.menu = self.previous.pop()
+                elif kind == "option":
+                    self.waiting_for_id = False
+                    self.echo(value.text)
+                    self._perform(value.action)
+                else:
+                    self.echo(value)
+                    self._perform(lambda: self.submit(value))
+        except Quit:
+            pass
+        except BaseException as exc:  # shown once the window is closed
+            self._crash = exc
+        finally:
+            self.screen.close()
+
+    def describe(self) -> str:
+        if not self.case.loaded:
+            return "Nothing loaded"
+        filters = self.case.filter_text()
+        return " \u00b7 ".join([plural(sum(1 for s in self.case.stats if s.entries), "source"),
+                                plural(len(self.case.analysis.spikes), "spike"),
+                                *([f"Filter: {filters}"] if filters else [])])
+
+    def farewell(self) -> None:
+        """The window is gone after leaving, so repeat what matters in the normal terminal."""
+        lines: list[Line] = []
+        if self.case.loaded:
+            lines.append([("class:strong", "logdetective"), ("", f"  {self.case.timeline.count:,} entries, "
+                          f"{plural(len(self.case.analysis.spikes), 'error spike')}")])
+            spike = self.case.spike
+            if spike and spike.suspects:
+                top = spike.suspects[0]
+                lines.append([("", f"Top suspect for the spike at {format_utc(spike.onset)} UTC: "),
+                              ("class:strong", f"[{top.score}] "),
+                              ("", f"{clean(top.pattern.service, 40)}: {clean(top.template, 200)}")])
+        lines += [[("", f"Saved: {clean(str(path))}")] for path in dict.fromkeys(self.saved)]
+        command = hints.fetch(list(dict.fromkeys(self.saved)))
+        if command:
+            lines.append([("", "Copy to your computer, from there:  "), ("class:strong", clean(command))])
+        for line in lines:
+            print_formatted_text(FormattedText(self.screen.fit(line)), style=STYLE, output=self.output)
+
+    def _perform(self, action) -> None:
+        self._outdated = self._keep_copy = False
+        menu = self._attempt(action)
+        if self._outdated:  # Esc must not lead back to patterns and numbers that are gone
+            self.previous = []
+            self.menu = menu or (Menu("", [], self.main_buttons()) if self.case.loaded else self.home())
+        elif menu is not None:
+            self.previous = (self.previous + [self.menu])[-20:]
+            self.menu = menu
+        if not self._keep_copy:
+            choices = [o.text for o in menu.items] if menu else []
+            self._copyable = "\n".join([self.screen.result_text(), *([menu.title, *choices] if choices else [])])
+
+    def _attempt(self, action) -> Menu | None:
+        try:
+            return action()
+        except (ValueError, OutputError) as exc:
+            self.error(str(exc))
+            return
+        except OSError as exc:
+            self.error(f"{exc.strerror or exc}: {exc.filename}" if exc.filename else str(exc))
+            return
+        except Quit:
+            raise
+        except Exception as exc:  # a bug must not throw away a long scan
+            self.error(f"Unexpected problem ({type(exc).__name__}: {exc})."
+                       + (" Your logs are still loaded." if self.case.loaded else ""))
+        return None
+
+    def submit(self, text: str) -> Menu | None:
+        """Decide what the user meant. Order matters: the most explicit form wins."""
+        text = text.strip()
+        waiting, self.waiting_for_id = self.waiting_for_id, False
+        if not text:
+            return None
+        numbers = [int(n) for n in PASTE.findall(text)]
+        pasted = [self.pastes.pop(n) for n in numbers if n in self.pastes]
+        if pasted:
+            return self.load(lambda: self.case.add_paste("\n".join(pasted)))
+        if numbers:
+            raise ValueError("That pasted text is no longer available. Paste it again.")
+
+        name, _, rest = text.partition(" ")
+        command = self.find_command(name) if name.startswith("/") else None
+        if command and (name[1:] == command.name or not split_paths(text)):
+            return command.run(rest.strip())
+        if text.lower() in ("exit", "quit", "help", "?"):
+            return self.commands["help" if text.lower() in ("help", "?") else "exit"].run("")
+        if waiting and not (re.search(r"[\\/.*]", text) and split_paths(text)):
+            return self.cmd_trace(text)
+        if text.isdigit() and 0 < int(text) <= len(self.menu.items):
+            return self.menu.items[int(text) - 1].action()
+
+        # Once logs are loaded, a bare word is a search even if a file has that name.
+        if not self.case.loaded or re.search(r"[\\/.*]", text):
+            paths = split_paths(text)
+            if paths:
+                return self.load(lambda: self.case.add_files(paths))
+        if looks_like_path(text):
+            if re.fullmatch(r"/\w+", name):
+                raise ValueError(f"Unknown command or missing file: {name}. Type /help for commands.")
+            raise ValueError(f"Nothing found at: {text}")
+        if looks_like_log(text):
+            return self.load(lambda: self.case.add_paste(text))
+        return self.search(text)
+
+    def find_command(self, name: str) -> Command | None:
+        """Accept a full name or an unambiguous beginning, such as /tr for /trace."""
+        name = name[1:].lower()
+        if name in self.commands:
+            return self.commands[name]
+        close = [c for n, c in self.commands.items() if name and n.startswith(name)]
+        return close[0] if len(close) == 1 else None
+
+    # ------------------------------------------------------------ printing
+
+    def print(self, lines: list[Line]) -> None:
+        self.screen.append(lines)
+
+    def say(self, text: str, style: str = "") -> None:
+        self.print([[(style, clean(text))]])
+
+    def error(self, text: str) -> None:
+        self.print([[("class:bad", "! "), ("", clean(text))]])
+
+    def echo(self, text: str) -> None:
+        self.print([[]])
+        self.screen.begin_result()
+        self.print([[("class:accent", "\u276f "), ("class:strong", clean(text, 500))]])
+
+    def banner(self) -> None:
+        rows = [f"logdetective {__version__}", "Finds what caused an outage in your logs.",
+                "Drop a file or folder here, paste log lines, or type / for commands.",
+                "This is not an AI: it runs commands and searches text, all on this computer."]
+        width = min(max(map(len, rows)) + 4, max(20, self.output.get_size().columns - 1))
+        border = "class:border"
+        self.print([[(border, "\u256d" + "\u2500" * (width - 2) + "\u256e")]]
+                   + [[(border, "\u2502 "), ("class:strong" if i == 0 else "",
+                                              clean(r, width - 4).ljust(width - 4)), (border, " \u2502")]
+                      for i, r in enumerate(rows)]
+                   + [[(border, "\u2570" + "\u2500" * (width - 2) + "\u256f")]])
+
+    @property
+    def width(self) -> int:
+        return self.output.get_size().columns
+
+    # ------------------------------------------------------------ menus and views
+
+    def home(self) -> Menu:
+        return Menu("", [], [
+            option("Scan this folder", lambda: self.load(lambda: self.case.add_files(["."]))),
+            option("Try the demo", lambda: self.cmd_demo("")),
+            *([option("System journal", lambda: self.cmd_journal(""))] if journal.available() else []),
+            option("Help", lambda: self.cmd_help("")), option("Exit", lambda: self.cmd_exit(""))])
+
+    def need_logs(self) -> None:
+        if not self.case.loaded:
+            raise ValueError("Load some logs first: drop a file or folder here, or type its path.")
+
+    def load(self, action) -> Menu | None:
+        """Run a scan with a progress line. Ctrl+C keeps what was read so far."""
+        self.case.on_progress = self._progress
+        self._scan_started = time.monotonic()
+        self._outdated = True
+        with self._scanning():
+            messages = action()
+        for message in messages:
+            self.say(message, "class:warn")
+        if not self.case.stats:
+            if not messages:
+                self.say("There are no files to read there.", "class:warn")
+            return None
+        return self.cmd_suspects("")
+
+    @contextmanager
+    def _scanning(self):
+        """While this runs, Ctrl+C stops the scan at its next progress report."""
+        self.screen.stop = False
+        self.screen.scanning = True
+        self.screen.show_status("Reading...")
+        try:
+            yield
+        finally:
+            self.screen.scanning = False
+            self.screen.show_status("")
+
+    def _progress(self, stats) -> None:
+        if self.screen.stop:
+            raise Stopped
+        time.sleep(0.001)  # whatever the scan does, the window gets a turn here
+        seconds = time.monotonic() - self._scan_started
+        self.screen.show_status(f"Reading {clean(self.case._hide(stats.path), max(20, self.width - 50))}: "
+                                f"{stats.lines:,} lines, {seconds:.0f}s (Ctrl+C stops)")
+
+    def main_buttons(self) -> list[Option]:
+        buttons = []
+        if self.case.analysis.spikes:
+            buttons.append(option("Suspects", lambda: self.cmd_suspects("")))
+        return buttons + [
+            option("Errors", lambda: self.list_patterns(True)),
+            option("Trace a request", lambda: self.cmd_trace("")),
+            option("Open report", lambda: self.cmd_report("")),
+            option("Save case file", lambda: self.cmd_case(""))]
+
+    def pattern_option(self, p: Pattern, lead: str, suspect: Suspect | None = None) -> Option:
+        return Option([("class:strong", lead), level_piece(p.level), ("class:code", f" {clean(p.service, 24)}: "),
+                       ("", clean((suspect or p).template, 300))], lambda: self.show_pattern(p, suspect))
+
+    def suspect_option(self, s: Suspect) -> Option:
+        return self.pattern_option(s.pattern, f"[{s.score}] ", s)
+
+    def show_pattern(self, p: Pattern, suspect: Suspect | None = None) -> Menu:
+        self.need_logs()
+        self.print(self.case.pattern_view(p, suspect))
+        items = [option(f"Trace {i}", lambda i=i: self.cmd_trace(i)) for i in self.case.ids_in([p])]
+        return Menu("Follow one of these requests?" if items else "", items, self.main_buttons())
+
+    def list_patterns(self, errors_only: bool, text: str = "") -> Menu | None:
+        self.need_logs()
+        found = self.case.patterns(errors_only, text)
+        filters = self.case.filter_text()
+        scope = (f" matching '{text}'" if text else "") + (
+            f" ({filters}; /reset shows all)" if filters else "")
+        if not found:
+            self.say(f"No {'errors' if errors_only else 'patterns'}{scope}.")
+            return None
+        kind = "error pattern" if errors_only else "pattern"
+        self.print([[("class:strong", plural(len(found), kind)), ("", scope)]])
+        if len(found) > MAX_LISTED:
+            self.say(f"The menu lists the first {MAX_LISTED}.", "class:dim")
+        if self.case.period and self.case.timeline.width > 1:
+            self.say(f"Counted in steps of {self.case.timeline.width} seconds.", "class:dim")
+        size = len(f"{found[0][1]:,}")
+        return Menu("Pick one to see sample lines",
+                    [self.pattern_option(p, f"{n:>{size},}x ") for p, n in found[:MAX_LISTED]],
+                    self.main_buttons())
+
+    def search(self, text: str) -> Menu | None:
+        self.need_logs()
+        every_line = option("Search every log line", lambda: self.cmd_trace(text))
+        if self.case.patterns(text=text):
+            menu = self.list_patterns(False, text)
+            menu.buttons.insert(0, every_line)
+            return menu
+        self.say(f"No pattern or sample contains '{text}'.")
+        if text.endswith("?"):
+            self.say("I match text, I do not answer questions. /help lists what I can do.", "class:dim")
+            return None
+        return Menu("Most lines are only counted, not kept. Read the files again to look for it?",
+                    [], [every_line, *self.main_buttons()])
+
+    # ------------------------------------------------------------ commands
+
+    def cmd_scan(self, argument: str) -> Menu | None:
+        if not argument:
+            raise ValueError("Write a path after /scan, such as /scan logs/")
+        paths = split_paths(argument)
+        if not paths:
+            raise ValueError(f"Nothing found at: {argument}")
+        return self.load(lambda: self.case.add_files(paths))
+
+    def cmd_journal(self, period: str) -> Menu | None:
+        if not journal.available():
+            raise ValueError("This system has no systemd journal (journalctl is missing).")
+        if period:
+            journal.period(period)  # complain before anything is loaded
+            return self.load(lambda: self.case.add_journal(period))
+        choices = (("Last hour", "1h"), ("Last 6 hours", "6h"), ("Last 24 hours", "24h"),
+                   ("Last 7 days", "7d"), ("Since the last start of this machine", "boot"))
+        return Menu("How much of the system journal?", [
+            option(text, lambda p=p: self.cmd_journal(p)) for text, p in choices])
+
+    def cmd_suspects(self, _: str) -> Menu | None:
+        if not self.case.stats:
+            self.need_logs()
+        self.print(self.case.overview(self.width))
+        if not self.case.loaded:
+            return None
+        spike = self.case.spike
+        buttons = self.main_buttons()[bool(spike):]
+        if spike is None:
+            errors = self.case.patterns(errors_only=True)[:MENU_ROWS]
+            return Menu("Most frequent errors" if errors else "",
+                        [self.pattern_option(p, f"{n:,}x ") for p, n in errors], buttons)
+        if len(self.case.analysis.spikes) > 1:
+            buttons.insert(0, option("Next spike", self.next_spike))
+        if not spike.suspects:
+            self.say("No new message pattern appeared shortly before this spike.")
+        return Menu(f"What probably caused spike {self.case.spike_index + 1}?" if spike.suspects else "",
+                    [self.suspect_option(s) for s in spike.suspects], buttons)
+
+    def next_spike(self) -> Menu | None:
+        self.case.spike_index = (self.case.spike_index + 1) % len(self.case.analysis.spikes)
+        return self.cmd_suspects("")
+
+    def cmd_trace(self, trace_id: str) -> Menu | None:
+        self.need_logs()
+        if not trace_id:
+            self.waiting_for_id = True
+            spike = self.case.spike
+            near = [p for p, _ in spike.top_errors] if spike else [p for p, _ in self.case.patterns()]
+            items = [option(i, lambda i=i: self.cmd_trace(i)) for i in self.case.ids_in(near, 6)]
+            self.say("Type or paste a request ID" + (", or pick one that failed." if items else "."))
+            return Menu("Requests seen in the errors" if items else "", items, self.main_buttons())
+        self.case.on_progress = self._progress
+        self._scan_started = time.monotonic()
+        try:
+            with self._scanning():
+                found, dropped = self.case.trace(trace_id)
+        except Stopped:
+            self.say("Search stopped.")
+            return None
+        if not found:
+            self.say(f"No log entry mentions '{trace_id}'.")
+            return None
+        self.print(self.case.trace_view(trace_id, found, dropped))
+        return Menu("", [], self.main_buttons())
+
+    def _choose(self, title: str, names: list[str], action) -> Menu:
+        return Menu(title, [option(n, lambda n=n: action(n)) for n in names], self.main_buttons())
+
+    def cmd_service(self, name: str) -> Menu | None:
+        self.need_logs()
+        if not name:
+            return self._choose("Which service?", self.case.services()[:MAX_LISTED], self.cmd_service)
+        self.case.set_service(name)
+        return self.list_patterns(False)
+
+    def cmd_level(self, name: str) -> Menu | None:
+        self.need_logs()
+        if not name:
+            return self._choose("Which level?", self.case.levels(), self.cmd_level)
+        self.case.set_level(name)
+        return self.list_patterns(False)
+
+    def cmd_time(self, text: str) -> Menu | None:
+        self.need_logs()
+        self.case.set_period(text)
+        return self.list_patterns(False)
+
+    def cmd_reset(self, _: str) -> Menu | None:
+        self.need_logs()
+        self.case.reset_filters()
+        self.say("All filters removed.")
+        return self.cmd_suspects("")
+
+    def cmd_report(self, name: str) -> None:
+        self.need_logs()
+        path = Path(name.strip("\"'") or REPORT_NAME).expanduser()
+        self.case.write_html(path)
+        self.saved.append(path.absolute())
+        opened = self.open_file(path)
+        self.print([[("class:good", "Report written: "), ("", clean(str(path.absolute())))]]
+                   + ([] if opened else self.fetch_lines(path)
+                      or [[("class:dim", "Open it in a browser to see it.")]]))
+
+    def cmd_case(self, name: str) -> None:
+        self.need_logs()
+        path = Path(name.strip("\"'") or CASE_NAME).expanduser()
+        self.case.write_case(path)
+        self.saved.append(path.absolute())
+        self.print([[("class:good", "Case file written: "), ("", clean(str(path.absolute())))],
+                    *self.fetch_lines(path),
+                    [("class:dim", "Masking is best effort. Read it before you share it.")]])
+
+    def fetch_lines(self, path: Path) -> list[Line]:
+        command = hints.fetch([path])
+        return [[("", "To copy it to your computer, run there:")], [("class:code", clean(command))],
+                [("class:dim", "If that address does not work, use the one you connect with.")]] if command else []
+
+    def cmd_files(self, _: str) -> None:
+        self.print(self.case.files_view())
+
+    def cmd_lookback(self, text: str) -> Menu | None:
+        self.need_logs()
+        try:
+            minutes = float(text)
+        except ValueError:
+            minutes = 0
+        if not 0 < minutes <= 100_000:
+            raise ValueError("Write a number of minutes, such as /lookback 30")
+        self.case.lookback = minutes * 60
+        self.case.analyse(keep_spike=True)
+        self._outdated = True
+        return self.cmd_suspects("")
+
+    def cmd_tz(self, name: str) -> Menu | None:
+        if not name:
+            raise ValueError("Write a zone, such as /tz +02:00 or /tz Europe/Paris")
+        self.case.tz = parse_tz(name)
+        self.say(f"Timestamps without a zone are now read as {name}. Times are still shown in UTC.")
+        return self.load(self.case.reload) if self.case.stats else None
+
+    def cmd_reload(self, _: str) -> Menu | None:
+        if not self.case.stats:
+            self.need_logs()
+        return self.load(self.case.reload)
+
+    def cmd_new(self, _: str) -> Menu:
+        self.case.clear()
+        self._outdated = True
+        self.screen.clear()
+        self.banner()
+        self.say("Started over. Drop a file or folder here.")
+        return self.home()
+
+    def cmd_demo(self, _: str) -> Menu | None:
+        from logdetective.cli import create_demo
+        create_demo(Path(DEMO_NAME))
+        self.case.clear()
+        self.say(f"Created logs of 3 made-up services in {DEMO_NAME}/logs. "
+                 f"The real cause is in {DEMO_NAME}/ANSWER.md.")
+        return self.load(lambda: self.case.add_files([str(Path(DEMO_NAME, "logs"))]))
+
+    def cmd_copy(self, _: str) -> None:
+        self._keep_copy = True  # a second /copy copies the same result
+        if not self._copyable.strip():
+            raise ValueError("There is no result to copy yet.")
+        size = plural(self._copyable.count("\n") + 1, "line")
+        if self.copy_text(self._copyable):
+            self.say(f"Copied {size}.")
+        else:
+            self.screen.terminal_clipboard(self._copyable)
+            self.say(f"Sent {size} to your terminal's clipboard. Some terminals do not allow that.")
+
+    def cmd_mouse(self, _: str) -> None:
+        self.mouse = not self.mouse
+        self.say("The mouse is on: click choices, scroll with the wheel, and hold Shift while dragging "
+                 "to select text." if self.mouse else
+                 "The mouse is off: drag to select text, and scroll with PgUp and PgDn. "
+                 "/mouse turns it on again.")
+
+    def cmd_help(self, _: str) -> None:
+        self.print([[("class:strong", "Drop or paste"), ("", " a file, folder or log lines to add them. "
+                     "Any other text searches the patterns.")], []]
+                   + [[("class:code", f"  /{c.name + ' ' + c.argument:<20}"), ("", c.help)]
+                      for c in self.commands.values()]
+                   + [[], [("class:dim", "Arrow keys choose, Enter confirms, Tab completes, Esc goes back, "
+                                         "Ctrl+D leaves.")],
+                      [("class:dim", "Scroll with the mouse wheel, PgUp and PgDn, Home and End. "
+                                     "Hold Shift while dragging to select text, or use /copy.")]])
+
+    def cmd_exit(self, _: str) -> None:
+        raise Quit
+
+    # ------------------------------------------------------------ the input box
+
+    def input_hint(self) -> str:
+        return ("Type or paste a request ID" if self.waiting_for_id else
+                "Search, drop another file, or type /" if self.case.loaded else
+                "Drop a file, paste logs, search, or type /")
+
+    def pasted(self, data: str) -> str:
+        """What to put in the input box for pasted text. Long logs become a short marker."""
+        data = data.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+        if "\n" not in data and len(data) < 2000:
+            return data
+        paths = split_paths(data)
+        if paths:
+            return " ".join(f'"{p}"' for p in paths)
+        self._paste_count += 1
+        number = self._paste_count
+        self.pastes[number] = data
+        lines = data.count("\n") + 1
+        return f"[Pasted {lines:,} lines #{number}]" if lines > 1 else f"[Pasted 1 line #{number}]"
+
+
+class ShellCompleter(Completer):
+    """Completes commands, their arguments and paths."""
+
+    def __init__(self, shell: Shell):
+        self.shell = shell
+        self.paths = PathCompleter(expanduser=True)
+
+    def get_completions(self, document, event):
+        text = document.text_before_cursor
+        name, space, rest = text.partition(" ")
+        shell = self.shell
+        if text.startswith("/") and not space:
+            for c in shell.commands.values():
+                if c.name.startswith(text[1:].lower()):
+                    yield Completion(f"/{c.name}", start_position=-len(text),
+                                     display=f"/{c.name} {c.argument}".strip(), display_meta=c.help)
+        command = shell.find_command(name) if name.startswith("/") else None
+        if command and space:
+            choices = {"service": shell.case.services, "level": shell.case.levels,
+                       "time": lambda: ["spike"],
+                       "trace": lambda: shell.case.ids_in([p for p, _ in shell.case.patterns(True)], 8)}
+            if command.name in choices:
+                if shell.screen.busy:  # a scan is changing the data right now
+                    return
+                for value in choices[command.name]():
+                    if value.lower().startswith(rest.lower()):
+                        yield Completion(value, start_position=-len(rest), display=clean(value, 40))
+                return
+            if command.name not in ("scan", "report", "case"):
+                return
+            text = rest
+        elif not looks_like_path(text) and not event.completion_requested:
+            return
+        word = text.lstrip("\"'")
+        if event.completion_requested or len(word) > 1:
+            yield from self.paths.get_completions(Document(word), event)
+
+
+def open_in_browser(path: Path) -> bool:
+    """Open a file with the desktop's browser. False when there is no desktop."""
+    if hints.over_ssh():
+        return False
+    target = str(path.absolute())
+    try:
+        if os.name == "nt":
+            os.startfile(target)
+            return True
+        if shutil.which("wslpath") and shutil.which("explorer.exe"):
+            target = subprocess.run(["wslpath", "-w", target], capture_output=True, text=True,
+                                    timeout=10, check=True).stdout.strip()
+            command = ["explorer.exe", target]
+        elif (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and shutil.which("xdg-open"):
+            command = ["xdg-open", target]
+        else:
+            return False
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False

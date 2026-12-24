@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "logdetective"
+description = "Scan log files and find what caused an outage"
+readme = "README.md"
+requires-python = ">=3.11"
+dynamic = ["version"]
+dependencies = ["prompt_toolkit>=3.0.47,<4"]
+
+[project.scripts]
+logdetective = "logdetective.cli:main"
+
+[tool.setuptools]
+packages = ["logdetective"]
+
+[tool.setuptools.package-data]
+logdetective = ["*.html"]
+
+[tool.setuptools.dynamic]
+version = { attr = "logdetective.__version__" }
