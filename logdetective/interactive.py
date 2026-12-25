@@ -21,7 +21,7 @@ from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.output import create_output
 
-from logdetective import __version__, fun, hints, journal
+from logdetective import __version__, fun, hints, journal, shell
 from logdetective.analysis import Suspect
 from logdetective.report import OutputError, clean
 from logdetective.screen import (MENU_ROWS, PASTE, STYLE, Menu, Option, Screen, copy_to_clipboard,
@@ -68,6 +68,8 @@ class Shell:
         self.summary = ""  # what is loaded, for the status line
         self.saved: list[Path] = []
         self._copyable = ""
+        self._last_folder = ""  # where '!cd -' goes
+        self._root_allowed = False
         self._crash: BaseException | None = None
         self.screen = Screen(self, input, self.output, ShellCompleter(self), InMemoryHistory())
         self.commands = {c.name: c for c in (
@@ -217,6 +219,11 @@ class Shell:
         if not text:
             return None
         numbers = [int(n) for n in PASTE.findall(text)]
+        if text.startswith("!") or any(re.fullmatch("!.*", self.pastes.get(n, "")) for n in numbers):
+            if numbers:
+                raise ValueError("Pasted lines are never run. To run a command, type ! yourself, then type or "
+                                 "paste the command on one line.")
+            return self.cmd_shell(text[1:].strip())
         pasted = [self.pastes.pop(n) for n in numbers if n in self.pastes]
         if pasted:
             return self.load(lambda: self.case.add_paste("\n".join(pasted)))
@@ -610,11 +617,71 @@ class Shell:
                      "Any other text searches the patterns.")], []]
                    + [[("class:code", f"  /{c.name + ' ' + c.argument:<20}"), ("", c.help)]
                       for c in self.commands.values()]
+                   + [[("class:code", f"  {'!COMMAND':<21}"), ("", "Run a shell command, such as !ls or !cd logs. "
+                        "It can change files, unlike logdetective itself.")]]
                    + [[], [("class:dim", "Arrow keys choose, Enter confirms, Tab completes, Esc goes back, "
                                          "Ctrl+D leaves.")],
                       [("class:dim", "Scroll with the mouse wheel, PgUp and PgDn, Home and End. "
                                      "Hold Shift while dragging to select text, or use /copy.")]])
         return self.folded()
+
+    # ------------------------------------------------------------ shell commands
+
+    def cmd_shell(self, command: str) -> Menu | None:
+        if not command:
+            raise ValueError("Write a command after the !, such as !ls or !cd logs")
+        if shell.is_cd(command):
+            return self.change_folder(shell.cd_target(command, self._last_folder))
+        program = shell.full_screen_program(command)
+        if program:
+            raise ValueError(f"{program} needs a whole terminal. Run it in a normal terminal window.")
+        if shell.is_root() and not self._root_allowed:
+            def allowed():
+                self._root_allowed = True
+                self.menu = self.previous.pop()
+                return self.run_shell(command)
+            return Menu(f"logdetective runs as root, so this command would too: {clean(command, 200)}",
+                        [], [option("Run it as root", allowed)])
+        return self.run_shell(command)
+
+    def run_shell(self, command: str) -> Menu | None:
+        screen, began = self.screen, time.monotonic()
+        screen.stop, screen.scanning = False, True
+        try:
+            ended = shell.run(
+                command, self.width, lambda lines: self.print([[("", line)] for line in lines]),
+                lambda count: screen.show_status(f"Running {clean(command, 40)}: {count:,} lines, "
+                                                 f"{time.monotonic() - began:.0f}s (Ctrl+C stops)"),
+                lambda: screen.stop)
+        finally:
+            screen.scanning = False
+            screen.show_status("")
+        if ended.stopped:
+            self.say("Stopped.", "class:warn")
+        elif ended.code:
+            self.say(f"Exit code {ended.code}", "class:warn")
+            if re.search(r"\b(?:sudo|su|ssh|passwd)\b", command):
+                self.say("Commands that ask for a password need a normal terminal window.", "class:dim")
+        elif not ended.lines:
+            self.say("No output.", "class:dim")
+        if re.match(r"cd\b", command):
+            self.say(f"The folder is still {shell.here()}. Use !cd on its own to change it.", "class:dim")
+        return self.folded()
+
+    def change_folder(self, folder: str) -> None:
+        before = shell.here()
+        os.chdir(folder)
+        if before:
+            self.case.pin_paths(before)
+            self._last_folder = before
+        self.say(f"Now in {shell.here()}")
+
+    def folder_name(self) -> str:
+        """The current folder, short enough for the status line."""
+        folder, home = shell.here(), os.path.expanduser("~")
+        if folder == home or folder.startswith(home + os.sep):
+            folder = "~" + folder[len(home):]
+        return folder if len(folder) <= 30 else "\u2026" + folder[-29:]
 
     def cmd_exit(self, _: str) -> None:
         raise Quit
@@ -629,7 +696,11 @@ class Shell:
     def pasted(self, data: str) -> str:
         """What to put in the input box for pasted text. Long logs become a short marker."""
         data = data.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
-        if "\n" not in data and len(data) < 2000:
+        # Text from elsewhere must not become a command by itself: the ! has to be typed.
+        command = data.lstrip().startswith("!") and not self.screen.buffer.document.text_before_cursor.strip()
+        if command:
+            data = data.lstrip()
+        if "\n" not in data and len(data) < 2000 and not command:
             return data
         paths = split_paths(data)
         if paths:
@@ -647,11 +718,18 @@ class ShellCompleter(Completer):
     def __init__(self, shell: Shell):
         self.shell = shell
         self.paths = PathCompleter(expanduser=True)
+        self.folders = PathCompleter(expanduser=True, only_directories=True)
 
     def get_completions(self, document, event):
         text = document.text_before_cursor
         name, space, rest = text.partition(" ")
         shell = self.shell
+        if text.startswith("!"):
+            word = re.split(r"\s", text[1:])[-1]
+            if event.completion_requested or looks_like_path(word) and len(word) > 1:
+                paths = self.folders if re.match(r"!\s*cd\b", text) else self.paths
+                yield from paths.get_completions(Document(word), event)
+            return
         if text.startswith("/") and not space:
             for c in shell.commands.values():
                 if c.name.startswith(text[1:].lower()):

@@ -38,6 +38,7 @@ from logdetective import fun
 from logdetective.hints import over_ssh
 from logdetective.report import clean
 from logdetective.session import Line
+from logdetective.shell import is_root
 
 STYLE = Style.from_dict({
     "strong": "bold", "dim": "ansibrightblack", "good": "ansigreen", "warn": "ansiyellow",
@@ -231,6 +232,7 @@ class Screen:
         self.scanning = False
         self.stop = False  # the user wants the scan to end
         self.leaving = False
+        self.root = is_root()  # worth knowing before running a shell command
         self.status = ""
         self.verb = ""  # shines in front of the status
         self._verb_since = 0.0
@@ -409,12 +411,16 @@ class Screen:
                 return self.fit([("", "  "), *shown,
                                  ("", "  " + clean(self.status, max(10, self.width - len(verb) - 7)))])
             return self.fit([("class:accent", "  " + clean(self.status, max(10, self.width - 3)))])
-        left = "\u2191\u2193 choose  Enter confirm  Esc back  / commands"
+        left = "\u2191\u2193 choose  Enter confirm  Esc back  / commands  ! shell"
         right = clean(self.shell.summary, max(10, self.width - 4))
-        space = self.width - len(right) - 6
+        root = "root \u00b7 " if self.root else ""
+        folder = clean(self.shell.folder_name()) + " \u00b7 "
+        if self.width - len(left) - len(root + folder + right) < 6:
+            folder = ""  # the first to go in a narrow window
+        space = self.width - len(root + right) - 6
         left = left if len(left) <= space else "/ commands" if space >= 10 else ""
-        gap = " " * max(2, self.width - len(left) - len(right) - 4)
-        return self.fit([("class:dim", "  " + left + gap), ("", right)])
+        gap = " " * max(2, self.width - len(left) - len(root + folder + right) - 4)
+        return self.fit([("class:dim", "  " + left + gap), ("class:bad", root), ("class:dim", folder), ("", right)])
 
     def _menu(self) -> list:
         rows = (self.output.get_size().rows - 9) // 2

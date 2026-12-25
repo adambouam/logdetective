@@ -106,6 +106,20 @@ class Investigation:
         hint = hints.access(self.stats, messages, self.arguments())
         return messages + ([hint] if hint else [])
 
+    def pin_paths(self, folder: str) -> None:
+        """The current folder is about to change: paths relative to `folder` become full ones."""
+        def full(path) -> str:
+            return os.path.normpath(os.path.join(folder, os.path.expanduser(path)))
+
+        moved = {str(f): full(f) for f in self.files if not f.is_absolute()}
+        self.files = [Path(full(f)) for f in self.files]
+        self.given = [full(p) for p in self.given]
+        for s in self.stats:
+            s.path = moved.get(s.path, s.path)
+        for p in self.timeline.patterns.values():
+            for sample in (*p.samples, *(w.sample for w in (p.wordings or {}).values())):
+                sample.path = moved.get(sample.path, sample.path)
+
     def add_journal(self, period: str) -> list[str]:
         if any(s.journal for s in self.stats):
             raise ValueError("The journal is loaded already. /new starts over.")

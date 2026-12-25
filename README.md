@@ -46,6 +46,8 @@ What probably caused spike 1?
 - **Text** that is not a path or a command searches the patterns. This is a text search, not an AI.
 - **Commands** start with `/`, and a unique beginning is enough: `/tr req-8f3a21bc`. `/help` lists
   them all. Useful ones: `/service payments`, `/level warn`, `/time 10:10-10:20`, `/reset`.
+- **Shell commands** start with `!`: `!ls -lh`, `!cd /var/log/shop`, `!grep -c refused *.log`. The status
+  line shows the current folder, and Ctrl+C stops a command. See below for what to know about them.
 - **More files** join the same timeline. `/new` starts over.
 - **Scrolling:** the mouse wheel, PgUp and PgDn, or Home and End. When more text follows below, the line
   above the choices says so; click it to jump to the end. The input box stays where it is, also during
@@ -55,6 +57,15 @@ What probably caused spike 1?
 
 - **The Log**, the mascot, greets you with a random move when the window opens, and the words shine during a scan.
   `/fun` turns that off, and is remembered. Nothing moves in terminals without color.
+
+About shell commands:
+
+- They run with your rights and can change or delete files, even though logdetective itself only reads logs.
+- Only what you type after a typed `!` is run, never pasted text that brings its own `!`, and nothing from a
+  log. When logdetective runs as root, for example with `sudo`, it asks once before running a command as root.
+- They get no keyboard: programs that fill the screen (`vim`, `top`) or ask for a password need a normal
+  terminal. Of very long output, the first and the last 1,000 lines are shown.
+- Their output is shown as it is: secrets are not masked there.
 
 `logdetective -i logs/` opens the session with files already loaded. Most follow-ups are instant.
 Tracing an ID reads the files again, because only counts and samples stay in memory.
@@ -187,6 +198,7 @@ python3 -m tests.generate_logs --size-mb 500           # one big log, to measure
 | `journal.py`, `hints.py` | the systemd journal; advice for protected logs and remote machines |
 | `report.py`, `template.html` | terminal, HTML and Markdown output |
 | `session.py`, `interactive.py`, `screen.py` | interactive mode: its logic, its commands, and its window |
+| `shell.py` | shell commands started with `!` |
 | `demo.py` | sample logs with a known cause |
 
 The interactive mode uses [prompt_toolkit](https://github.com/prompt-toolkit/python-prompt-toolkit)
