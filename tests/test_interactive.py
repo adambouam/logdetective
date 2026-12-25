@@ -244,6 +244,33 @@ class State(SessionTest):
         self.assertNotIn("NoneType", text)
         self.assertEqual(self.shell.previous, [])
 
+    def test_reading_folds_the_suspects_and_escape_unfolds_them(self):
+        shown, choice = "What probably caused spike 1?", lambda: chosen.append(self.shell.menu.selected)
+        for command in ("/files", "/help"):
+            with self.subTest(command):
+                chosen = []
+                self.play("\x1b[B", choice, command, ENTER, command, ENTER, ESC, choice, paths=self.demo_logs())
+                before, *_, folded, folded_again, unfolded = [
+                    text for at, text in enumerate(self.screens) if not at or text != self.screens[at - 1]]
+                self.assertIn(shown, before)
+                for text in (folded, folded_again):
+                    self.assertNotIn(shown, text)
+                    self.assertIn("[\u276fSuspects ]", text)
+                self.assertIn(shown, unfolded)
+                self.assertEqual(chosen, [1, 1])  # still at the same suspect
+
+    def test_the_suspects_button_unfolds_too(self):
+        self.play("/files", ENTER, ENTER, paths=self.demo_logs())
+        self.assertIn("What probably caused spike 1?", self.screens[-1])
+
+    def test_the_list_stays_after_small_commands(self):
+        self.play("/copy", ENTER, "/mouse", ENTER, paths=self.demo_logs())
+        self.assertIn("What probably caused spike 1?", self.screens[-1])
+
+    def test_help_keeps_the_first_choices_when_nothing_is_loaded(self):
+        self.play("/help", ENTER)
+        self.assertIn("Try the demo", self.screens[-1])
+
     def test_choosing_a_button_ends_the_request_for_an_id(self):
         text = self.play("/trace", ENTER, RIGHT, RIGHT, ENTER, "declined", ENTER, paths=self.demo_logs())
         self.assertIn("matching 'declined'", text)

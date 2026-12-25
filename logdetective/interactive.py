@@ -529,8 +529,13 @@ class Shell:
         return [[("", "To copy it to your computer, run there:")], [("class:code", clean(command))],
                 [("class:dim", "If that address does not work, use the one you connect with.")]] if command else []
 
-    def cmd_files(self, _: str) -> None:
+    def folded(self) -> Menu | None:
+        """Only the row of buttons, to leave room for something to read. Esc brings the list back."""
+        return Menu("", [], self.main_buttons()) if self.case.loaded and self.menu.items else None
+
+    def cmd_files(self, _: str) -> Menu | None:
         self.print(self.case.files_view())
+        return self.folded()
 
     def cmd_lookback(self, text: str) -> Menu | None:
         self.need_logs()
@@ -600,7 +605,7 @@ class Shell:
         self.say(("The Log is back on duty." if self.fun else "Strictly business from now on. /fun brings The Log back.")
                  + ("" if stored else " This could not be saved, so it lasts until you leave."))
 
-    def cmd_help(self, _: str) -> None:
+    def cmd_help(self, _: str) -> Menu | None:
         self.print([[("class:strong", "Drop or paste"), ("", " a file, folder or log lines to add them. "
                      "Any other text searches the patterns.")], []]
                    + [[("class:code", f"  /{c.name + ' ' + c.argument:<20}"), ("", c.help)]
@@ -609,6 +614,7 @@ class Shell:
                                          "Ctrl+D leaves.")],
                       [("class:dim", "Scroll with the mouse wheel, PgUp and PgDn, Home and End. "
                                      "Hold Shift while dragging to select text, or use /copy.")]])
+        return self.folded()
 
     def cmd_exit(self, _: str) -> None:
         raise Quit
