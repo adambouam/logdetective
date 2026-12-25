@@ -49,7 +49,7 @@ What probably caused spike 1?
 - **Shell commands** start with `!`: `!ls -lh`, `!cd /var/log/shop`, `!grep -c refused *.log`. The input
   box changes its color, the status line shows the current folder, and Ctrl+C stops a command. See below for what to know about them.
 - **More files** join the same timeline. `/new` starts over.
-- **Scrolling:** the mouse wheel, PgUp and PgDn, or Home and End. When more text follows below, the line
+- **Scrolling:** the mouse wheel, PgUp and PgDn, or Home and End. When more text follows below, a line
   above the choices says so; click it to jump to the end. The input box stays where it is, also during
   a scan.
 - **Copying:** `/copy` copies the last result. To select text yourself, hold Shift while dragging (in

@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.buffer import Buffer
-from prompt_toolkit.filters import Always, Condition
+from prompt_toolkit.filters import Condition
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import (ConditionalContainer, Dimension, HSplit, Layout, UIContent,
@@ -43,7 +43,7 @@ from logdetective.shell import is_root
 STYLE = Style.from_dict({
     "strong": "bold", "dim": "ansibrightblack", "good": "ansigreen", "warn": "ansiyellow",
     "bad": "ansired", "code": "ansicyan", "quote": "ansibrightblack", "accent": "ansicyan bold",
-    "border": "ansibrightblack", "shell": "ansimagenta bold", "selected": "bold", "button": "", "button.selected": "reverse bold",
+    "border": "ansibrightblack", "shell": "ansimagenta bold", "button": "", "chosen": "reverse bold",
     # Both colors are set, so the band is readable whatever the terminal's own background is.
     "command": "bg:#303030 #ffffff bold", "command.mark": "#5fd7d7",
     "bark": "#005fd7", "cut": "#0087d7", "leaf": "#00af00", "lens": "#5fafff", "face": "bold",
@@ -59,8 +59,7 @@ PASTE = re.compile(r"\[Pasted (?:[\d,]+ lines|1 line) #(\d+)\]")
 MENU_ROWS = 10
 MAX_LINES = 20_000  # result lines kept for scrolling back
 WHEEL_ROWS = 3
-# An empty row above the input box, above the line and below it, in windows of at least so many rows.
-SPACES = ABOVE_BOX, ABOVE_LINE, BELOW_LINE = 20, 24, 28
+SPACE_FROM = 20  # rows a window needs for an empty one between the choices and the input box
 
 
 def _is_command(row: Line) -> bool:
@@ -186,7 +185,8 @@ class Menu:
             for style, text in self.items[i].label:
                 text = text[:max(0, space)]
                 space -= len(text)
-                out.append((style + (" class:selected" if chosen else ""), text, handler))
+                # In one color: inverting each part's own would make a patchwork of blocks.
+                out.append(("class:chosen" if chosen else style, text, handler))
             out.append(("", "\n"))
         below = len(self.items) - top - rows
         if below > 0:
@@ -200,7 +200,7 @@ class Menu:
                     out.append(("", "\n"))
                     used = 0
                 out.append(("", "  "))
-                out.append(("class:button.selected" if chosen else "class:button", text, click(button)))
+                out.append(("class:chosen" if chosen else "class:button", text, click(button)))
                 used += len(text) + 2
             out.append(("", "\n"))
         return out if active else [("class:dim", *rest) for _, *rest in out]
@@ -415,10 +415,13 @@ class Screen:
         return self.fit([("", "\u256d" + title + "\u2500" * max(0, self.width - 2 - len(title)) + "\u256e")])
 
     def _divider(self) -> list:
-        """A plain line. It only says when more follows below: long results open at their first
-        line, so that is easy to miss. A click on it goes to the end."""
+        """An empty row between the results and the choices. It becomes a line when more follows
+        below: long results open at their first line, so that is easy to miss. A click on it goes
+        to the end."""
         below = max(0, len(self._rows) - self._top - self._height)
-        text = f"\u2500\u2500 \u2193 {below:,} more line{'s' * (below > 1)} "[:self.width] if below else ""
+        if not below:
+            return [("", " " * (self.width - 1), self.wheel)]
+        text = f"\u2500\u2500 \u2193 {below:,} more line{'s' * (below > 1)} "[:self.width]
 
         def to_the_end(event):
             if event.event_type == MouseEventType.MOUSE_UP:
@@ -454,11 +457,11 @@ class Screen:
         return self.fit([("class:dim", "  " + left + gap), ("class:bad", root), ("class:dim", folder), ("", right)])
 
     def _menu(self) -> list:
-        rows = (self.output.get_size().rows - 9 - sum(map(self._has_room, SPACES))) // 2
+        rows = (self.output.get_size().rows - 9 - self._has_room()) // 2
         return self.fit(self.shell.menu.render(self.width, rows, self._clickable, not self.buffer.text)[:-1])
 
-    def _has_room(self, rows: int) -> bool:
-        return self.output.get_size().rows >= rows
+    def _has_room(self) -> bool:
+        return self.output.get_size().rows >= SPACE_FROM
 
     def _clickable(self, chosen: Option):
         def handler(event):
@@ -623,21 +626,16 @@ class Screen:
         hint = AfterInput(lambda: [("class:dim", self.shell.input_hint() if self.buffer.text in ("", "!") else "")])
         entry = BufferControl(self.buffer, input_processors=[hint])
 
-        def space(rows, shown=Always()):
-            blank = FormattedTextControl(lambda: [("", " " * (self.width - 1), self.wheel)])
-            return ConditionalContainer(Window(blank, height=1), Condition(lambda: self._has_room(rows)) & shown)
-
+        blank = FormattedTextControl(lambda: [("", " " * (self.width - 1), self.wheel)])
         root = HSplit([
             Window(OutputPane(self), height=Dimension(min=1, weight=1)),
-            space(ABOVE_LINE),
             Window(FormattedTextControl(self._divider), height=1),
-            space(BELOW_LINE, has_menu | completing),
             # Suggestions take the menu's place, so the input box never moves.
             ConditionalContainer(Window(FormattedTextControl(self._completions), dont_extend_height=True),
                                  completing),
             ConditionalContainer(Window(FormattedTextControl(self._menu), dont_extend_height=True),
                                  has_menu & ~completing),
-            space(ABOVE_BOX),
+            ConditionalContainer(Window(blank, height=1), Condition(self._has_room) & (has_menu | completing)),
             Window(FormattedTextControl(self._box_top), height=1, style=self._box_style),
             VSplit([side(), Window(FormattedTextControl([("class:accent", symbol(" \u276f "))]), width=3),
                     Window(entry, height=1), side()]),

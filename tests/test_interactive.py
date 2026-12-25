@@ -489,17 +489,30 @@ class FullWindow(SessionTest):
             self.assertIn("\u2191\u2193 choose", screen)
         for screen in (typed, shell):
             self.assertIn("  1. ", screen)  # still there to click
-            self.assertEqual(screen.split("\u2500\n", 1)[-1].count("\u276f"), 1)  # only the input box
+            self.assertEqual(screen.split("What probably")[-1].count("\u276f"), 1)  # only the input box
         self.assertIn("Enter confirm  Tab complete  \u2191\u2193 history  Esc clear", typed)
 
-    def test_there_is_space_around_the_choices(self):
+    def test_there_is_some_space_around_the_choices(self):
         logs = self.demo_logs()
-        for rows, spaces in ((40, (True, True, True)), (24, (True, False, True)), (18, (False, False, False))):
-            self.play("/help", ENTER, paths=logs, rows=rows)
-            screen = self.screens[-1].split("\n")
-            line = next(i for i, row in enumerate(screen) if row.startswith("\u2500\u2500"))
-            self.assertEqual(tuple(not screen[i].strip() for i in (line - 1, line + 1, self.bar(self.screens[-1]) - 2)),
-                             spaces, rows)
+        for rows, above_box in ((30, True), (20, True), (18, False)):
+            self.play("/help", ENTER, END, paths=logs, rows=rows)
+            for text, more in ((self.screens[2], True), (self.screens[3], False)):
+                screen, box = text.split("\n"), self.bar(text) - 1
+                buttons = next(i for i, row in enumerate(screen) if "Suspects ]" in row)
+                self.assertEqual(box - buttons - 1, above_box, rows)
+                if more:
+                    self.assertRegex(screen[buttons - 1], r"^\u2500\u2500 \u2193 \d+ more lines \u2500+$")
+                else:
+                    self.assertEqual(screen[buttons - 1].strip(), "")
+                self.assertTrue(screen[buttons - 2].strip())  # and not more than that
+
+    def test_the_chosen_row_has_one_color(self):
+        self.play(paths=self.demo_logs())
+        self.shell.menu.selected = 0
+        label = self.shell.menu.items[0].label
+        shown = self.shell.menu.render(100, 10, lambda _: None)
+        self.assertGreater(len(label), 2)
+        self.assertEqual(sum(style == "class:chosen" for style, *_ in shown), len(label))
 
     def test_small_windows(self):
         logs = self.demo_logs()
@@ -517,7 +530,7 @@ class FullWindow(SessionTest):
             return next(row for row in screen.split("\n") if row.startswith("\u2500\u2500"))
         self.assertRegex(divider(start), r"^\u2500\u2500 \u2193 \d+ more lines \u2500+$")
         self.assertIn("use /copy", end)
-        self.assertRegex(divider(end), "^\u2500+$")  # older text needs no hint
+        self.assertNotIn("\n\u2500\u2500", end)  # older text needs no hint
         self.assertNotEqual(up, end)
         self.assertIn("logdetective", home.split("\n")[0])
         self.assertEqual(down.split("\n")[0], home.split("\n")[3])
