@@ -2,10 +2,10 @@ import random
 import time
 import unittest
 
-from logdetective.grouping import OVERFLOW, Grouper, mask
-from logdetective.reader import Entry
+from logdetective.finding.grouping import OVERFLOW, Grouper, mask
+from logdetective.reading.reader import Entry
 from logdetective.redact import redact
-from logdetective.timeline import MAX_BUCKETS, Timeline
+from logdetective.finding.timeline import MAX_BUCKETS, Timeline
 from tests.helpers import TempDirTest
 
 
@@ -70,10 +70,10 @@ class Limits(unittest.TestCase):
 
     def test_varied_free_text_is_not_slow(self):
         rng, words = random.Random(1), ["".join(random.Random(i).choices("abcdefgh", k=6)) for i in range(5000)]
-        grouper, start = Grouper(), time.perf_counter()
+        grouper, start = Grouper(), time.process_time()
         for _ in range(8000):
             grouper.add("a", "INFO", " ".join(rng.choices(words, k=12)))
-        self.assertLess(time.perf_counter() - start, 4)
+        self.assertLess(time.process_time() - start, 4)
 
 
 class TimelineCounts(TempDirTest):
@@ -176,7 +176,7 @@ class Redaction(TempDirTest):
         for unit in ("a", "a-", "1a", "a.", "/a", "password", "'\\", "a@", ":", "1.", "eyJ", "{\"", "://a:",
                      "password=a,", "<token>", "pass word for ", "password=[", "://a:b@"):
             text = unit * (16_000 // len(unit))
-            start = time.perf_counter()
+            start = time.process_time()
             redact(text)
             mask(text)
-            self.assertLess(time.perf_counter() - start, 1.0, unit)
+            self.assertLess(time.process_time() - start, 1.0, unit)

@@ -14,10 +14,11 @@ dependencies = ["prompt_toolkit>=3.0.47,<4"]
 logdetective = "logdetective.cli:main"
 
 [tool.setuptools]
-packages = ["logdetective"]
+packages = ["logdetective", "logdetective.reading", "logdetective.finding", "logdetective.output",
+            "logdetective.window"]
 
 [tool.setuptools.package-data]
-logdetective = ["*.html"]
+"logdetective.output" = ["*.html"]
 
 [tool.setuptools.dynamic]
 version = { attr = "logdetective.__version__" }

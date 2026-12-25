@@ -14,15 +14,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from logdetective import hints, journal
-from logdetective.analysis import DEFAULT_LOOKBACK, Analysis, Spike, Suspect, analyse, duration
-from logdetective.reader import (ERROR_LEVELS, LEVELS, Entry, FileStats, LogReader, find_files)
+from logdetective.finding.analysis import DEFAULT_LOOKBACK, Analysis, Spike, Suspect, analyse, duration
+from logdetective.finding.timeline import Pattern, Timeline
+from logdetective.finding.trace import find_trace, masked_lines
+from logdetective.output import hints
+from logdetective.output.report import (case_file, clean, count_errors, file_remarks, html_report,
+                                        write_output, zone_note)
+from logdetective.reading import journal
+from logdetective.reading.reader import ERROR_LEVELS, LEVELS, Entry, FileStats, LogReader, find_files
+from logdetective.reading.timestamps import TimeParser, format_utc
 from logdetective.redact import redact
-from logdetective.report import (case_file, clean, count_errors, file_remarks, html_report,
-                                 write_output, zone_note)
-from logdetective.timeline import Pattern, Timeline
-from logdetective.timestamps import TimeParser, format_utc
-from logdetective.trace import find_trace, masked_lines
 
 Line = list[tuple[str, str]]
 Source = Callable[[LogReader], Iterator[Entry]]

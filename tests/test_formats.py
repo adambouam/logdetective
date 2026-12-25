@@ -8,9 +8,9 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from logdetective.analysis import analyse
-from logdetective.reader import LogReader
-from logdetective.timeline import Timeline
+from logdetective.finding.analysis import analyse
+from logdetective.reading.reader import LogReader
+from logdetective.finding.timeline import Timeline
 
 WHEN = datetime(2026, 12, 20, 9, 15, 30, tzinfo=timezone.utc).timestamp()
 FAILED = "Payment 7 failed"

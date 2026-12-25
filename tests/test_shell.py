@@ -8,14 +8,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from logdetective import shell
-from logdetective.reader import LogReader
+from logdetective.window import shell
+from logdetective.reading.reader import LogReader
 from logdetective.redact import redact
 from tests.helpers import TempDirTest
 from tests.test_interactive import ENTER, ESC, SessionTest, paste  # makes the bundled packages importable
 
-from logdetective.interactive import last_word, quoted
-from logdetective.screen import wrap
+from logdetective.window.interactive import last_word, quoted
+from logdetective.window.screen import wrap
 
 POSIX = os.name == "posix"
 

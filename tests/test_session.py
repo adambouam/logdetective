@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 from logdetective.demo import generate
-from logdetective.session import (Investigation, Stopped, find_ids, looks_like_log, split_paths,
+from logdetective.window.session import (Investigation, Stopped, find_ids, looks_like_log, split_paths,
                                   to_local_path)
 from tests.helpers import TempDirTest, epoch
 

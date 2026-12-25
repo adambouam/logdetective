@@ -3,11 +3,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from logdetective.analysis import analyse
+from logdetective.finding.analysis import analyse
 from logdetective.demo import generate, rank_of_cause
-from logdetective.reader import Entry, LogReader
-from logdetective.timeline import Timeline
-from logdetective.trace import find_trace
+from logdetective.reading.reader import Entry, LogReader
+from logdetective.finding.timeline import Timeline
+from logdetective.finding.trace import find_trace
 from tests.helpers import TempDirTest
 
 T0 = 1_773_133_200.0

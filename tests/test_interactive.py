@@ -22,11 +22,11 @@ from prompt_toolkit.output import ColorDepth  # noqa: E402
 from prompt_toolkit.output.vt100 import Vt100_Output  # noqa: E402
 from prompt_toolkit.utils import get_cwidth  # noqa: E402
 
-from logdetective import fun  # noqa: E402
+from logdetective.window import fun  # noqa: E402
 from logdetective.demo import generate  # noqa: E402
-from logdetective.interactive import Shell  # noqa: E402
-from logdetective.screen import ASCII, Menu, option, wrap  # noqa: E402
-from logdetective.session import Investigation  # noqa: E402
+from logdetective.window.interactive import Shell  # noqa: E402
+from logdetective.window.screen import ASCII, Menu, option, wrap  # noqa: E402
+from logdetective.window.session import Investigation  # noqa: E402
 from tests.helpers import Terminal, TempDirTest  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent

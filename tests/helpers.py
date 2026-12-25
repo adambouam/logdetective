@@ -5,7 +5,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-from logdetective.reader import LogReader
+from logdetective.reading.reader import LogReader
 
 
 def epoch(text: str) -> float:

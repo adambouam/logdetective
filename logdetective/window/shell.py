@@ -21,10 +21,10 @@ import time
 from collections import deque
 from dataclasses import dataclass
 
-from logdetective.grep import GrepLines, is_grep
-from logdetective.reader import _GENERIC_STEMS, LogReader, service_from_path
+from logdetective.output.report import _CONTROL
+from logdetective.reading.grep import GrepLines, is_grep
+from logdetective.reading.reader import _GENERIC_STEMS, LogReader, service_from_path
 from logdetective.redact import EMAIL, IP, SECRET, redact
-from logdetective.report import _CONTROL
 
 HEAD = 1000  # lines shown at once; of longer output, the last lines follow at the end
 TAIL = 1000

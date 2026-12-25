@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from logdetective.cli import main
-from logdetective.reader import OUTPUT_MARKER
+from logdetective.reading.reader import OUTPUT_MARKER
 from tests.helpers import TempDirTest
 
 ROOT = Path(__file__).resolve().parent.parent

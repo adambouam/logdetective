@@ -5,8 +5,8 @@ from __future__ import annotations
 from bisect import insort
 from collections import Counter, defaultdict
 
-from logdetective.grouping import OVERFLOW, Grouper
-from logdetective.reader import ERROR_LEVELS, Entry
+from logdetective.finding.grouping import OVERFLOW, Grouper
+from logdetective.reading.reader import ERROR_LEVELS, Entry
 from logdetective.redact import cut, redact
 
 # Each width divides the next, so counts can be merged into wider buckets exactly.

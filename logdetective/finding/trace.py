@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
-from logdetective.reader import Entry
+from logdetective.reading.reader import Entry
 
 MAX_ENTRIES = 5000
 

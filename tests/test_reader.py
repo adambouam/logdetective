@@ -5,9 +5,9 @@ import os
 import tracemalloc
 from datetime import timedelta, timezone
 
-from logdetective import reader as reader_module
-from logdetective.reader import LogReader, find_files, service_from_path
-from logdetective.timestamps import TimeParser, parse_tz
+from logdetective.reading import reader as reader_module
+from logdetective.reading.reader import LogReader, find_files, service_from_path
+from logdetective.reading.timestamps import TimeParser, parse_tz
 from tests.helpers import TempDirTest, epoch
 
 T = epoch("2026-03-10T09:15:30")

@@ -9,7 +9,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from statistics import median
 
-from logdetective.timeline import WIDTHS, Pattern, Sample, Timeline, Wording, rebucket
+from logdetective.finding.timeline import WIDTHS, Pattern, Sample, Timeline, Wording, rebucket
 
 TARGET_BUCKETS = 240
 MIN_BUCKETS = 5  # fewer than this and there is no "normal" to compare with

@@ -23,15 +23,17 @@ from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.output import create_output
 
-from logdetective import __version__, fun, hints, journal, shell
-from logdetective.analysis import Suspect
-from logdetective.report import OutputError, clean
-from logdetective.screen import (MENU_ROWS, PASTE, STYLE, Menu, Option, Screen, copy_to_clipboard,
-                                 option)
-from logdetective.session import (Investigation, Line, Stopped, level_piece, looks_like_log,
-                                  looks_like_path, plural, split_paths)
-from logdetective.timeline import Pattern
-from logdetective.timestamps import format_utc, parse_tz
+from logdetective import __version__
+from logdetective.finding.analysis import Suspect
+from logdetective.finding.timeline import Pattern
+from logdetective.output import hints
+from logdetective.output.report import OutputError, clean
+from logdetective.reading import journal
+from logdetective.reading.timestamps import format_utc, parse_tz
+from logdetective.window import fun, shell
+from logdetective.window.screen import MENU_ROWS, PASTE, STYLE, Menu, Option, Screen, copy_to_clipboard, option
+from logdetective.window.session import (Investigation, Line, Stopped, level_piece, looks_like_log,
+                                         looks_like_path, plural, split_paths)
 
 REPORT_NAME, CASE_NAME, DEMO_NAME = ("logdetective-report.html", "logdetective-case.md",
                                      "logdetective-demo")

@@ -10,15 +10,17 @@ import sys
 import tempfile
 from pathlib import Path
 
-from logdetective import __version__, hints, journal
-from logdetective.analysis import analyse
-from logdetective.reader import OUTPUT_MARKER, LogReader, find_files
+from logdetective import __version__
+from logdetective.finding.analysis import analyse
+from logdetective.finding.timeline import Timeline
+from logdetective.finding.trace import find_trace, masked_lines
+from logdetective.output import hints
+from logdetective.output.report import (OutputError, case_file, check_output, clean, html_report,
+                                        terminal_summary, write_output)
+from logdetective.reading import journal
+from logdetective.reading.reader import OUTPUT_MARKER, LogReader, find_files
+from logdetective.reading.timestamps import format_utc, parse_tz
 from logdetective.redact import redact
-from logdetective.report import (OutputError, case_file, check_output, clean, html_report,
-                                 terminal_summary, write_output)
-from logdetective.timeline import Timeline
-from logdetective.timestamps import format_utc, parse_tz
-from logdetective.trace import find_trace, masked_lines
 
 DEFAULT_HTML = "logdetective-report.html"
 DEFAULT_CASE = "logdetective-case.md"
@@ -117,8 +119,8 @@ def run_interactive(parser, args) -> int:
             or os.environ.get("TERM") == "dumb"):
         parser.error("the interactive mode needs a full terminal; give a PATH instead")
     load_toolkit()
-    from logdetective.interactive import Shell
-    from logdetective.session import Investigation
+    from logdetective.window.interactive import Shell
+    from logdetective.window.session import Investigation
 
     sources, titles = [], []
     if args.journal:

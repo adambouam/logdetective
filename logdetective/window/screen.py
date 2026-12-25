@@ -34,11 +34,11 @@ from prompt_toolkit.output import ColorDepth
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 
-from logdetective import fun
-from logdetective.hints import over_ssh
-from logdetective.report import clean
-from logdetective.session import Line
-from logdetective.shell import is_root
+from logdetective.output.hints import over_ssh
+from logdetective.output.report import clean
+from logdetective.window import fun
+from logdetective.window.session import Line
+from logdetective.window.shell import is_root
 
 STYLE = Style.from_dict({
     "strong": "bold", "dim": "ansibrightblack", "good": "ansigreen", "warn": "ansiyellow",

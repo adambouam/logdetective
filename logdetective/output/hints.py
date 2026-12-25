@@ -8,7 +8,7 @@ import shlex
 import shutil
 from pathlib import Path
 
-from logdetective.reader import FileStats
+from logdetective.reading.reader import FileStats
 
 JOURNAL_GROUP = "systemd-journal"
 

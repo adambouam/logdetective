@@ -8,8 +8,8 @@ from __future__ import annotations
 import os
 import re
 
-from logdetective.reader import service_from_path
-from logdetective.timestamps import TimeParser
+from logdetective.reading.reader import service_from_path
+from logdetective.reading.timestamps import TimeParser
 
 _COMMAND = re.compile(r"(?:^|[\s|;&(/\\])(?:[efz]|bz|xz|rip)?grep\b|(?:^|[\s|;&(/\\])(?:rg|ag|findstr)(?:\.exe)?\s", re.I)
 _NUMBER = re.compile(r"\d{1,9}(?=([:-]))")

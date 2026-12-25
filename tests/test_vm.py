@@ -9,9 +9,10 @@ import unittest
 from pathlib import Path, PurePosixPath
 from unittest import mock
 
-from logdetective import hints, journal
-from logdetective.reader import LogReader
-from logdetective.session import Investigation
+from logdetective.reading import journal
+from logdetective.output import hints
+from logdetective.reading.reader import LogReader
+from logdetective.window.session import Investigation
 from tests.helpers import TempDirTest, epoch
 
 ROOT = Path(__file__).resolve().parent.parent

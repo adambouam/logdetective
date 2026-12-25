@@ -9,11 +9,11 @@ import tempfile
 from importlib import resources
 from pathlib import Path
 
-from logdetective.analysis import Analysis, Spike, duration
-from logdetective.reader import ERROR_LEVELS, LEVELS, OUTPUT_MARKER, FileStats
+from logdetective.finding.analysis import Analysis, Spike, duration
+from logdetective.finding.timeline import Timeline, rebucket
+from logdetective.reading.reader import ERROR_LEVELS, LEVELS, OUTPUT_MARKER, FileStats
+from logdetective.reading.timestamps import format_utc
 from logdetective.redact import redact
-from logdetective.timeline import Timeline, rebucket
-from logdetective.timestamps import format_utc
 
 MAX_HTML_PATTERNS = 1000
 MAX_CASE_LINES = 199
@@ -160,7 +160,7 @@ def html_report(timeline: Timeline, analysis: Analysis, stats: list[FileStats],
     text = json.dumps(data, ensure_ascii=True, separators=(",", ":"))
     # Inside <script> only these characters could end the element or start a comment.
     text = text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
-    template = resources.files("logdetective").joinpath("template.html").read_text("utf-8")
+    template = resources.files("logdetective.output").joinpath("template.html").read_text("utf-8")
     return template.replace("/*DATA*/", text)
 
 

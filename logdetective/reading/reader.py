@@ -18,9 +18,9 @@ from dataclasses import dataclass, field
 from datetime import timezone, tzinfo
 from pathlib import Path
 
-from logdetective.journal import Journal, message_of, service_of
+from logdetective.reading.journal import Journal, message_of, service_of
+from logdetective.reading.timestamps import TimeParser
 from logdetective.redact import cut
-from logdetective.timestamps import TimeParser
 
 MAX_LINE = 1 << 20  # characters read from one line; the rest is discarded
 MAX_TEXT = 16_000  # characters kept from one text line
