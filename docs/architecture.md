@@ -24,6 +24,7 @@ sample lines per pattern stay. That is why tracing a request reads the files aga
 | `reading/timestamps.py` | `TimeParser`, one per file, remembers which format worked last |
 | `reading/reader.py` | `LogReader`: opens files, joins stack traces, understands all formats, counts bad lines |
 | `reading/journal.py` | the systemd journal |
+| `reading/remote.py` | `Machine`: a connection through the user's `ssh`; `Files`: logs there as a source |
 | `reading/grep.py` | takes off the file names and line numbers that `grep` adds |
 | `finding/grouping.py` | masking and grouping, after the Drain algorithm |
 | `finding/timeline.py` | counts per pattern in slots that widen as the logs get longer |
@@ -57,6 +58,20 @@ sample lines per pattern stay. That is why tracing a request reads the files aga
 - The worker prints with `Screen.append` and may touch the window only through `in_window_thread`.
 - A `!` command runs in a process group of its own (a job object on Windows), without keyboard or terminal.
   `shell.stop_all()` ends whatever is left when logdetective ends.
+
+## Another machine
+
+`/remote` sets `Shell.machine`. While it is set, `!` commands, paths and the journal go there. Loaded files keep their
+own reference to the machine, so they can be read again after leaving.
+
+- Each script is sent to a plain `sh` through its input. So no login shell and no Windows command line can change
+  its quoting. It starts with a random mark, because a login may print a greeting first.
+- The input stays open while the script runs. When it closes, also because logdetective was killed, the script ends
+  the command and all it started. Ending `ssh` alone leaves commands running over there.
+- Files arrive as one stream of `tar`, which is read and never unpacked. A cut-off stream can look complete, so only
+  the mark at the end of the error output proves that all of it came.
+- On Linux one connection is shared by all commands. The `ssh` of Windows cannot do that and logs in each time.
+- A hanging connection must not hang the window: `Running` looks for Ctrl+C itself while it waits.
 
 ## Installing
 

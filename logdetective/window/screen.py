@@ -38,14 +38,14 @@ from logdetective.output.hints import over_ssh
 from logdetective.output.report import clean
 from logdetective.window import fun
 from logdetective.window.session import Line
-from logdetective.window.shell import is_root
 
 STYLE = Style.from_dict({
     "strong": "bold", "dim": "ansibrightblack", "good": "ansigreen", "warn": "ansiyellow",
     "bad": "ansired", "code": "ansicyan", "quote": "ansibrightblack", "accent": "ansicyan bold",
-    "border": "ansibrightblack", "shell": "ansimagenta bold", "button": "", "chosen": "reverse bold",
+    "border": "ansibrightblack", "shell": "ansimagenta bold", "remote": "ansicyan bold",
+    "button": "", "chosen": "reverse bold",
     # Both colors are set, so the band is readable whatever the terminal's own background is.
-    "command": "bg:#303030 #ffffff bold", "command.mark": "#5fd7d7",
+    "command": "bg:#303030 #ffffff bold", "command.mark": "#5fd7d7", "command.where": "bg:#303030 #5fd7d7",
     "bark": "#005fd7", "cut": "#0087d7", "leaf": "#00af00", "lens": "#5fafff", "face": "bold",
     # The light is the terminal's own text color, so it shows on dark and light backgrounds.
     "shine": "#005fd7", "shine.near": "#5fafff", "shine.peak": "noinherit bold",
@@ -53,7 +53,8 @@ STYLE = Style.from_dict({
 # For terminals that cannot show Unicode.
 ASCII = str.maketrans({"\u256d": "+", "\u256e": "+", "\u2570": "+", "\u256f": "+", "\u2500": "-",
                        "\u2502": "|", "\u276f": ">", "\u2191": "^", "\u2193": "v", "\u00b7": "-",
-                       "\u252c": "+", "\u2534": "+", "\u25a0": "o", **dict(zip("▗▞▘▝▚▖╱╲", "./''\\./\\")), "\u25ce": "@", "\u25bd": "v", "\u266a": "*", "\u2026": "...",
+                       "\u252c": "+", "\u25a6": "#", "\u25c9": "o",
+                       "\u2534": "+", "\u25a0": "o", **dict(zip("▗▞▘▝▚▖╱╲", "./''\\./\\")), "\u25ce": "@", "\u25bd": "v", "\u266a": "*", "\u2026": "...",
                        **dict(zip("\u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588", "_..::==#"))})
 PASTE = re.compile(r"\[Pasted (?:[\d,]+ lines|1 line) #(\d+)\]")
 MENU_ROWS = 10
@@ -242,7 +243,6 @@ class Screen:
         self.closing = False  # and never True again after False, unlike stop
         self._mark_typed = False  # the ! at the start came from the keyboard
         self.leaving = False
-        self.root = is_root()  # worth knowing before running a shell command
         self.status = ""
         self.verb = ""  # shines in front of the status
         self._verb_since = 0.0
@@ -408,11 +408,25 @@ class Screen:
 
     def _box_style(self) -> str:
         """The input box changes its color when Enter would run a shell command, to red for root."""
-        return "class:border" if not self.in_shell_mode else "class:bad" if self.root else "class:shell"
+        return "class:border" if not self.in_shell_mode else "class:bad" if self.shell.root else "class:shell"
 
     def _box_top(self) -> list:
         title = "\u2500 shell " if self.in_shell_mode and self.width > 14 else ""
-        return self.fit([("", "\u256d" + title + "\u2500" * max(0, self.width - 2 - len(title)) + "\u256e")])
+        sign = self._remote_sign(self.width - len(title) - 6)
+        line = "\u2500" * max(0, self.width - 2 - len(title) - sum(len(text) for _, text in sign))
+        return self.fit([("", "\u256d" + title + line), *sign, ("", "\u256e")])
+
+    def _remote_sign(self, room: int) -> list:
+        """Whose machine the commands run on. In the edge of the box it is always visible, also
+        during a scan, and nothing has to move for it."""
+        machine = self.shell.machine
+        if not machine:
+            return []
+        lost = "" if machine.connected else " (not connected)"
+        start = f"{fun.SATELLITE} " if self.shell.fun and not self.plain and room >= 24 else "remote: "
+        name = clean(machine.target, max(4, room - len(start + lost)))
+        style = "class:bad" if lost else "class:remote"
+        return [("", " "), (style, start + name + lost), ("", " \u2500")]
 
     def _divider(self) -> list:
         """An empty row between the results and the choices. It becomes a line when more follows
@@ -447,7 +461,7 @@ class Screen:
                 "Enter confirm  Tab complete  \u2191\u2193 history  Esc clear" if self.buffer.text else
                 "\u2191\u2193 choose  Enter confirm  Esc back  / commands  ! shell")
         right = clean(self.shell.summary, max(10, self.width - 4))
-        root = "root \u00b7 " if self.root else ""
+        root = "root \u00b7 " if self.shell.root else ""
         folder = clean(self.shell.folder_name()) + " \u00b7 "
         if self.width - len(left) - len(root + folder + right) < 6:
             folder = ""  # the first to go in a narrow window

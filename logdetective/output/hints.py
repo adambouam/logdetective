@@ -22,7 +22,7 @@ def _user() -> str:
 
 def access(stats: list[FileStats], warnings: list[str], arguments: list[str]) -> str:
     """How to read the logs that this user may not read, or ''. `arguments` repeat the scan."""
-    denied = [s for s in stats if s.denied]
+    denied = [s for s in stats if s.denied and not s.machine]
     if os.name == "nt" or os.geteuid() == 0 or not (
             denied or any("Permission denied" in w for w in warnings)):
         return ""
@@ -34,6 +34,13 @@ def access(stats: list[FileStats], warnings: list[str], arguments: list[str]) ->
         text += (f"  Or join the group that may read them: sudo usermod -aG {','.join(sorted(groups))} "
                  f"{_user()}, then log in again.")
     return text
+
+
+def access_there(stats: list[FileStats]) -> str:
+    """The same for logs of other machines."""
+    names = sorted({s.machine for s in stats if s.denied and s.machine})
+    return (f"Your user may not read some logs on {', '.join(names)}. Connect as a user who may, or install "
+            "logdetective there and start it with sudo.") if names else ""
 
 
 def _reading_group(stats: FileStats) -> str:

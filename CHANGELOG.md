@@ -2,6 +2,12 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
+## Next
+
+- `/remote me@my-vm` works on another machine over SSH, with nothing installed there: `!` commands, `!cd`, paths and
+  the journal are those of that machine until `/remote off`. A small satellite on the input box shows where you are.
+- Logs of several machines and of your own computer can share one timeline.
+
 ## 1.5.4 (2026-12-25)
 
 - On Windows computers with one or very busy processor cores, reading logs in the window could take minutes.

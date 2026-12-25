@@ -3,7 +3,8 @@
 Finds what caused an outage by reading your log files. It merges all files into one timeline,
 spots error spikes, and ranks the new messages that appeared just before each spike.
 
-Everything runs on your computer: no AI, no network calls, and logs are only ever read.
+Everything runs on your computer: no AI, no network calls, and logs are only ever read. The one exception is
+`/remote`, which uses your own `ssh` to reach a machine you name.
 
 ## Install
 
@@ -84,7 +85,30 @@ paste its path. Windows paths also work in WSL.
 
 ## On a VM or server
 
-Install it over SSH from this folder. The VM needs neither internet nor root: if it has no Python
+Type `/remote` in the window. Nothing is installed or written there:
+
+```
+/remote me@vm1                                 connect
+/remote me@vm1 /var/log/shop /var/log/*.log    connect and load files, folders or .gz
+/remote me@vm1 journal 2h                      connect and load its system journal
+/remote off                                    come back; !exit does the same
+```
+
+- **While you are there,** `!ls`, `!cd /var/log` and every other `!` command run on that machine, and paths, `/scan`
+  and `/journal` mean that machine too. A small satellite with its name sits on the input box: `▦─◉─▦ me@vm1`
+  (`remote: me@vm1` after `/fun off`). Reports are saved on your own computer.
+- **Loaded logs stay** when you leave or go to another machine, so several servers share one timeline. `/reload`
+  and tracing read them again over SSH.
+- **Login:** with a key or an SSH agent, since the window cannot ask for a password. Connect once with `ssh me@vm1`
+  in a normal terminal first, so that your computer knows the machine. Ports and keys belong into `~/.ssh/config`.
+- **It needs** `ssh` on your side (Windows 10 and 11 have it) and Linux with `tar` on the other.
+- **Names are better than numbers:** IP addresses are masked, so files of `me@10.0.0.5` show as `<IP>:/var/log/...`.
+- What a command leaves running in the background there ends with that command.
+
+### Installing it there
+
+Better for very large logs, because then they do not cross the network, and for protected ones, because then you can
+use `sudo`. Install it over SSH from this folder. The VM needs neither internet nor root: if it has no Python
 3.11+, your computer downloads one and sends it along (Linux on x86-64 or ARM64).
 
 ```sh

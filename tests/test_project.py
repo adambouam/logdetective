@@ -59,6 +59,11 @@ class Code(unittest.TestCase):
             used = {n for n in imports(path) if n.split(".")[0] in NETWORK} - HARMLESS
             self.assertEqual(used, set(), path.name)
 
+    def test_other_machines_are_only_reached_when_the_user_names_one(self):
+        places = [(path.name, line.strip()) for path in self.files for line in path.read_text("utf-8").splitlines()
+                  if re.search(r"\bMachine\(|\bMachine\b.*\bimport\b.* as ", line)]
+        self.assertEqual(places, [("interactive.py", "machine = Machine(target)")])
+
     def test_the_report_never_writes_text_as_html_and_loads_nothing(self):
         page = (CODE / "output/template.html").read_text("utf-8")
         for bad in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "<link", " src=", "@import"):

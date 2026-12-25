@@ -22,6 +22,7 @@ from logdetective.output.report import (case_file, clean, count_errors, file_rem
                                         write_output, zone_note)
 from logdetective.reading import journal
 from logdetective.reading.reader import ERROR_LEVELS, LEVELS, Entry, FileStats, LogReader, find_files
+from logdetective.reading.remote import Files, Machine
 from logdetective.reading.timestamps import TimeParser, format_utc
 from logdetective.redact import redact
 
@@ -61,10 +62,12 @@ class Investigation:
         # its source again from the start.
         self.sources: list[Source] = []
         self.given: list[str] = []  # the paths as the user wrote them
+        self._remote: set[tuple[str, str]] = set()  # machine and file, of all files read from machines
         self._forget_results()
         self.reset_filters()
 
     _pasted = 0
+    missed: list[str] = []  # machines that the latest trace could not read completely
     on_analysis = None  # called when all is read and the search for causes begins
 
     def _forget_results(self) -> None:
@@ -107,6 +110,26 @@ class Investigation:
         hint = hints.access(self.stats, messages, self.arguments())
         return messages + ([hint] if hint else [])
 
+    def add_remote(self, machine: Machine, words: list[str]) -> list[str]:
+        """The same for files, folders and wildcards on another machine. Raises ValueError when all of
+        them mean nothing there."""
+        files, missing, messages = machine.find(words)
+        if missing and not files:
+            raise ValueError(f"Nothing found on {machine.target} at: {', '.join(missing)}")
+        messages += [f"nothing found at: {machine.label}:{path}" for path in missing]
+        new = [path for path, real in files if (machine.target, real) not in self._remote]
+        if len(new) < len(files):
+            messages.append(f"{len(files) - len(new)} already loaded. /reload reads them again.")
+        if new:
+            self._remote |= {(machine.target, real) for _, real in files}
+            source = Files(machine, new).read
+            self.sources.append(source)
+            before = len(self.stats)
+            messages += self._load([], [source])
+            hint = hints.access_there(self.stats[before:])
+            messages += [hint] if hint else []
+        return messages
+
     def pin_paths(self, folder: Path) -> None:
         """The current folder is about to change: paths relative to `folder` become full ones."""
         # Without os.path.normpath: behind a link, "link/../x" is not "x".
@@ -119,16 +142,18 @@ class Investigation:
             for sample in (*p.samples, *(w.sample for w in (p.wordings or {}).values())):
                 sample.path = moved.get(sample.path, sample.path)
 
-    def add_journal(self, period: str) -> list[str]:
-        if any(s.journal for s in self.stats):
+    def add_journal(self, period: str, machine: Machine | None = None) -> list[str]:
+        if any(s.journal and s.machine == (machine.label if machine else "") for s in self.stats):
             raise ValueError("The journal is loaded already. /new starts over.")
-        chosen = journal.period(period)
-        return self.add([], [lambda reader: reader.read_journal(chosen)])
+        chosen = journal.period(period, machine)
+        messages = self.add([], [lambda reader: reader.read_journal(chosen)])
+        hint = hints.access_there(self.stats[-1:])
+        return messages + ([hint] if hint else [])
 
     def arguments(self) -> list[str]:
         """The command line that opens the same logs again."""
         period = next((s.path.split("last ")[-1].strip(")") if "last " in s.path else "boot"
-                       for s in self.stats if s.journal), "")
+                       for s in self.stats if s.journal and not s.machine), "")
         return ["-i", *([f"--journal={period}"] if period else []),
                 *(os.path.abspath(os.path.expanduser(p)) for p in self.given)]
 
@@ -161,6 +186,9 @@ class Investigation:
                             "/reload reads everything.")
             if reader.stats:
                 reader.stats[-1].problem = "stopped before the end"
+        else:
+            lost = {s.machine: s.problem for s in reader.stats if s.machine and s.failed and "connect" in s.problem}
+            messages += [f"Not everything was read. {name}: {why}. /reload tries again." for name, why in lost.items()]
         finally:  # whatever happened, the numbers must match what is in the timeline
             self.stats += reader.stats
             if self.on_analysis:
@@ -179,7 +207,12 @@ class Investigation:
 
     def trace(self, trace_id: str) -> tuple[list[Entry], int]:
         """Read the logs again for one ID: only counts and samples are kept in memory."""
-        return find_trace(self._entries(self._reader(), self.files, self.sources), trace_id)
+        reader = self._reader()
+        result = find_trace(self._entries(reader, self.files, self.sources), trace_id)
+        # A machine may be out of reach by now. Then "nothing found" would be wrong.
+        before = {s.path for s in self.stats if s.failed}
+        self.missed = sorted({s.machine for s in reader.stats if s.machine and s.failed and s.path not in before})
+        return result
 
     # ------------------------------------------------------------ filters
 

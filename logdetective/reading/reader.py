@@ -164,6 +164,7 @@ class FileStats:
     unclear_zones: tuple[str, ...] = ()
     assumed_date: int = 0  # lines with only a time of day
     unclear_dates: int = 0  # lines dated like 05/06/2026
+    machine: str = ""  # where it is, unless on this computer
 
     @property
     def skipped(self) -> int:
@@ -197,8 +198,8 @@ def find_files(paths: list[str]) -> tuple[list[Path], list[str]]:
     return list(unique.values()), warnings
 
 
-def service_from_path(path: str) -> str:
-    """orders.log.2.gz -> orders; orders/app.log -> orders."""
+def service_from_path(path: str, here: bool = True) -> str:
+    """orders.log.2.gz -> orders; orders/app.log -> orders. Not `here`: a path on another machine."""
     p = Path(path)
     stem = p.name
     while not _IP_NAME.fullmatch(stem):  # 10.0.4.12.log is a host, not rotation number 12
@@ -208,7 +209,7 @@ def service_from_path(path: str) -> str:
         stem = shorter
     stem = re.sub(r"[-_.]?\d{4}[-_.]?\d\d[-_.]?\d\d.*$", "", stem).strip("-_.")
     if stem.lower() in _GENERIC_STEMS:
-        parent = p.resolve().parent.name
+        parent = (p.resolve() if here else p).parent.name
         if parent.lower() not in _GENERIC_DIRS:
             return parent
     return stem or p.name
@@ -247,14 +248,17 @@ class LogReader:
             stats.denied = isinstance(exc, PermissionError)
             stats.problem = f"cannot read: {exc.strerror or exc}"
 
-    def read_stream(self, source, name: str, service: str = "", grep=None) -> Iterator[Entry]:
-        """Read logs piped into the program. `grep` is a GrepLines when grep has found them."""
+    def read_stream(self, source, name: str, service: str = "", grep=None, mtime: float | None = None,
+                    machine: str = "") -> Iterator[Entry]:
+        """Read logs piped into the program. `grep` is a GrepLines when grep has found them. A file of
+        another machine comes with the time it was last changed."""
         stats = self._new_source(name)
-        stats.service = service
+        stats.machine = machine
+        stats.service = service or (service_from_path(name.removeprefix(f"{machine}:"), here=False) if machine else "")
         try:
             with _open_text(source, stats) as stream:
                 if stream:
-                    yield from self._entries(stream, TimeParser(self.tz), stats, grep)
+                    yield from self._entries(stream, TimeParser(self.tz, mtime), stats, grep)
         except (EOFError, zlib.error, OSError) as exc:
             stats.failed = True
             stats.problem = f"cannot read further than line {stats.lines} ({exc})"
@@ -262,12 +266,15 @@ class LogReader:
     def read_journal(self, journal: Journal) -> Iterator[Entry]:
         stats = self._new_source(journal.name)
         stats.journal = True
+        stats.machine = journal.machine.label if journal.machine else ""
         try:
             for choose_fields in (True, False):
                 with journal.open(choose_fields) as (process, messages):
                     stream = io.TextIOWrapper(process.stdout, "utf-8", "replace", newline="\n")
                     yield from self._entries(stream, TimeParser(self.tz), stats)
                     failed, said = process.wait() != 0, messages()
+                if failed:
+                    self.progress()  # perhaps it was the user who ended it
                 if not (failed and "output-fields" in said):
                     break
         except OSError as exc:
@@ -285,9 +292,17 @@ class LogReader:
     def _new_source(self, name: str) -> FileStats:
         stats = FileStats(name)
         self.stats.append(stats)
-        if self._on_progress:
-            self._on_progress(stats)
+        self.progress()
         return stats
+
+    def progress(self) -> None:
+        """Report where we are. Raises an exception when the user wants to stop."""
+        if self._on_progress:
+            self._on_progress(self.stats[-1] if self.stats else FileStats("the files"))
+
+    def unread(self, name: str, problem: str, machine: str, failed: bool = False, denied: bool = False) -> None:
+        """Note a file of another machine that could not be read, and why."""
+        self.stats.append(FileStats(name, problem=problem, machine=machine, failed=failed, denied=denied))
 
     def read_text(self, text: str, name: str) -> Iterator[Entry]:
         """Read log lines that were pasted rather than stored in a file."""

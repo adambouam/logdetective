@@ -7,6 +7,8 @@ file when something is decided; change an entry only when the owner changes thei
 
 - **Algorithms only.** No AI and no network calls, so that logs never leave the computer. The window says so,
   because the input box looks like a chat with an AI.
+- **`/remote` is the one exception to "no network".** The owner wanted to look at a VM without installing anything.
+  It only starts the user's own `ssh`, and only to a machine they typed. `Machine(` is created in one place.
 - **Linux and Windows, no macOS.** The owner's decision.
 - **It must install itself** with one command or a double click, also on servers without internet, Python or root.
 - **It must be useful on VMs over SSH:** no desktop needed, reports can be fetched, the journal can be read.
@@ -47,6 +49,16 @@ The model is Claude Code: full window, input box always at the bottom, buttons t
   scary. During a scan only a word shines, slowly.
 - `/fun` turns it all off and is remembered. Nothing moves without color.
 
+### Another machine
+
+- **A mode, not a single command.** The owner wanted `!ls` and `!cd` to run there until one leaves.
+- **The sign sits in the edge of the input box:** always visible, also during a scan, and nothing moves for it. A
+  satellite with fun, plain `remote:` without. The history names the machine for each `!` command.
+- **The installation on servers stays,** for logs too large for the network and for `sudo`.
+- **Keys only.** The window has no way to ask for a password safely. That would be a larger piece of work.
+- **After a lost connection nothing runs on this computer instead.** The next command connects again.
+- **Tab does not complete names of files there**, because each press would ask the network.
+
 ### Shell commands
 
 - **A `!` must be typed.** A pasted one is refused, although Claude Code allows it, because people paste text
@@ -71,7 +83,8 @@ The model is Claude Code: full window, input box always at the bottom, buttons t
 
 - `KNOWN_LIMITS` in `tests/check_logs.py` lists formats that are not always analysed correctly.
 - With a rare random seed, a small false spike can appear.
-- Never tried for real: `!sudo ...`, and "Add as logs" with Docker and SSH.
+- Never tried for real: `!sudo ...`, and "Add as logs" with Docker. `/remote` was tried with a real SSH server on
+  the same computer, from Linux and Windows, but not yet with a VM elsewhere, busybox or a slow line.
 
 ## Ideas, not decided
 
@@ -80,5 +93,5 @@ Ask the owner before building one of these.
 - "Showing 3 of 1,768" above samples, and a button that pages through every occurrence.
 - Compare two periods, or a good day with a bad one.
 - Watch a log live and report a spike as it happens.
-- Load logs from several servers at once over SSH.
+- Load logs from several servers with one command. `/remote` does one after the other.
 - Remember earlier cases and point out a cause that was seen before.

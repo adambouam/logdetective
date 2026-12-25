@@ -24,10 +24,10 @@ def is_grep(command: str) -> bool:
 
 class GrepLines:
     """Takes off what grep puts in front. It does so for every line or for none, so the first line
-    with a time decides. `folder` is where the command ran."""
+    with a time decides. `folder` is where the command ran, and not `here` means on another machine."""
 
-    def __init__(self, folder: str):
-        self.folder = folder
+    def __init__(self, folder: str, here: bool = True):
+        self.folder, self.here = folder, here
         self._shape: tuple[bool, bool] | None = None  # (names a file, has a line number)
         self._undecided = 0
         self._last = ""
@@ -36,7 +36,7 @@ class GrepLines:
 
     def service(self, path: str) -> str:
         if path and path not in self._services:
-            self._services[path] = service_from_path(os.path.join(self.folder, path))
+            self._services[path] = service_from_path(os.path.join(self.folder, path), self.here)
         return self._services.get(path, "")
 
     def split(self, line: str) -> tuple[str, str]:
@@ -91,7 +91,7 @@ class GrepLines:
 
     def _exists(self, path: str) -> bool:
         if path not in self._known:
-            self._known[path] = bool(path) and os.path.isfile(os.path.join(self.folder, path))
+            self._known[path] = self.here and bool(path) and os.path.isfile(os.path.join(self.folder, path))
         return self._known[path]
 
 

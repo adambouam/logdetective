@@ -20,6 +20,7 @@ MASCOT = [[(f"{MARK}{row}", ""), *line] for row, line in enumerate([
     [(BARK, " ╰────"), (FACE, "─"), (BARK, "─────┴"), (CUT, "─╯")],
 ])]
 MASCOT_WIDTH = 15
+SATELLITE = "▦─◉─▦"  # in the edge of the input box while commands run on another machine
 
 
 class Look:
@@ -60,7 +61,7 @@ MOVES = {
 
 READING = ["Dusting for fingerprints", "Collecting evidence", "Interviewing the logs", "Canvassing the scene",
            "Checking alibis", "Following the paper trail", "Reading between the lines"]
-RANKING, TRACING = "Lining up the suspects", "Tailing the request"
+RANKING, TRACING, CONNECTING = "Lining up the suspects", "Tailing the request", "Connecting"
 VERB_SECONDS = 9  # before the next verb: time for two passes of the light
 
 SHINE_SPEED = 8  # letters per second

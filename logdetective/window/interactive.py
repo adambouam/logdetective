@@ -29,6 +29,7 @@ from logdetective.finding.timeline import Pattern
 from logdetective.output import hints
 from logdetective.output.report import OutputError, clean
 from logdetective.reading import journal
+from logdetective.reading.remote import Machine
 from logdetective.reading.timestamps import format_utc, parse_tz
 from logdetective.window import fun, shell
 from logdetective.window.screen import MENU_ROWS, PASTE, STYLE, Menu, Option, Screen, copy_to_clipboard, option
@@ -73,6 +74,8 @@ class Shell:
         self.saved: list[Path] = []
         self._copyable = ""
         self._last_folder = ""  # where '!cd -' goes
+        self.machine: Machine | None = None  # where commands run and paths are, or None for this computer
+        self._here_is_root = shell.is_root()  # worth knowing before running a shell command
         self._root_allowed = False
         self._root_question: Menu | None = None  # belongs to one command, so it is asked and forgotten
         self.typed_commands: set[str] = set()  # they may be repeated from the history
@@ -82,6 +85,7 @@ class Shell:
         self.commands = {c.name: c for c in (
             Command("scan", "PATH", "Load a file, folder or glob", self.cmd_scan),
             Command("journal", "[PERIOD]", "Load the system journal, such as 2h, 7d or boot", self.cmd_journal),
+            Command("remote", "USER@HOST", "Run commands and read logs there; off comes back", self.cmd_remote),
             Command("suspects", "", "What probably caused the outage", self.cmd_suspects),
             Command("errors", "", "Most frequent errors", lambda _: self.list_patterns(True)),
             Command("patterns", "", "All message patterns", lambda _: self.list_patterns(False)),
@@ -127,6 +131,8 @@ class Shell:
             self.screen.events.put(("quit", None))
             worker.join(timeout=3)
             shell.stop_all()
+            if self.machine:
+                self.machine.close()
             sys.setswitchinterval(interval)
             for number, handler in signals.items():
                 signal.signal(number, handler)
@@ -147,6 +153,8 @@ class Shell:
                 self.screen.close()
                 return
             shell.stop_all()  # the terminal is gone, so there is no window to close
+            if self.machine:
+                self.machine.close()
             signal.signal(number, signal.SIG_DFL)
             os.kill(os.getpid(), number)
 
@@ -267,7 +275,7 @@ class Shell:
 
         name, _, rest = text.partition(" ")
         command = self.find_command(name) if name.startswith("/") else None
-        if command and (name[1:] == command.name or not split_paths(text)):
+        if command and (name[1:] == command.name or self.machine or not split_paths(text)):
             return command.run(rest.strip())
         if text.lower() in ("exit", "quit", "help", "?"):
             return self.commands["help" if text.lower() in ("help", "?") else "exit"].run("")
@@ -277,7 +285,14 @@ class Shell:
             return self.menu.items[int(text) - 1].action()
 
         # Once logs are loaded, a bare word is a search even if a file has that name.
-        if not self.case.loaded or re.search(r"[\\/.*]", text):
+        if self.machine:
+            if not looks_like_log(text) and (not self.case.loaded or re.search(r"[/.*]", text)):
+                try:
+                    return self.load_there(text)
+                except ValueError as exc:
+                    if looks_like_path(text) or not self.case.loaded:
+                        raise ValueError(self._maybe_here(exc, text)) from None
+        elif not self.case.loaded or re.search(r"[\\/.*]", text):
             paths = split_paths(text)
             if paths:
                 return self.load(lambda: self.case.add_files(paths))
@@ -311,7 +326,9 @@ class Shell:
     def echo(self, text: str) -> None:
         self.print([[]])
         self.screen.begin_result()
-        self.print([[("class:command.mark", "\u276f "), ("class:command", clean(text, 500))]])
+        where = [("class:command.where", f"{clean(self.machine.target, 40)} ")] if (
+            self.machine and text.startswith("!")) else []
+        self.print([[("class:command.mark", "\u276f "), *where, ("class:command", clean(text, 500))]])
 
     def banner(self) -> None:
         columns = self.output.get_size().columns
@@ -340,6 +357,13 @@ class Shell:
     # ------------------------------------------------------------ menus and views
 
     def home(self) -> Menu:
+        if self.machine:
+            machine, folder = self.machine, self.machine.folder
+            folder = "/var/log" if folder in (machine.home, "/") else folder  # all of these would be too much
+            return Menu("", [], [
+                option(f"Scan {clean(folder, 30)}", lambda: self.load_there(shlex.quote(folder))),
+                *([option("System journal", lambda: self.cmd_journal(""))] if machine.has_journal else []),
+                self._leave_button(), option("Help", lambda: self.cmd_help(""))])
         return Menu("", [], [
             option("Scan this folder", lambda: self.load(lambda: self.case.add_files(["."]))),
             option("Try the demo", lambda: self.cmd_demo("")),
@@ -403,7 +427,8 @@ class Shell:
             option("Errors", lambda: self.list_patterns(True)),
             option("Trace a request", lambda: self.cmd_trace("")),
             option("Open report", lambda: self.cmd_report("")),
-            option("Save case file", lambda: self.cmd_case(""))]
+            option("Save case file", lambda: self.cmd_case("")),
+            *([self._leave_button()] if self.machine else [])]
 
     def pattern_option(self, p: Pattern, lead: str, suspect: Suspect | None = None) -> Option:
         return Option([("class:strong", lead), level_piece(p.level), ("class:code", f" {clean(p.service, 24)}: "),
@@ -457,17 +482,20 @@ class Shell:
     def cmd_scan(self, argument: str) -> Menu | None:
         if not argument:
             raise ValueError("Write a path after /scan, such as /scan logs/")
+        if self.machine:
+            return self.load_there(argument)
         paths = split_paths(argument)
         if not paths:
             raise ValueError(f"Nothing found at: {argument}")
         return self.load(lambda: self.case.add_files(paths))
 
     def cmd_journal(self, period: str) -> Menu | None:
-        if not journal.available():
+        if not (self.machine.has_journal if self.machine else journal.available()):
             raise ValueError("This system has no systemd journal (journalctl is missing).")
         if period:
             journal.period(period)  # complain before anything is loaded
-            return self.load(lambda: self.case.add_journal(period))
+            self.reconnect()
+            return self.load(lambda: self.case.add_journal(period, self.machine))
         choices = (("Last hour", "1h"), ("Last 6 hours", "6h"), ("Last 24 hours", "24h"),
                    ("Last 7 days", "7d"), ("Since the last start of this machine", "boot"))
         return Menu("How much of the system journal?", [
@@ -513,6 +541,8 @@ class Shell:
         except Stopped:
             self.say("Search stopped.")
             return None
+        for name in self.case.missed:
+            self.say(f"{name} could not be read completely, so entries may be missing.", "class:warn")
         if not found:
             self.say(f"No log entry mentions '{trace_id}'.")
             return None
@@ -654,28 +684,112 @@ class Shell:
                       for c in self.commands.values()]
                    + [[("class:code", f"  {'!COMMAND':<21}"), ("", "Run a shell command, such as !ls or !cd logs. "
                         "It can change files, unlike logdetective itself.")]]
+                   + ([[("", f"  Commands, paths and /journal now mean {clean(self.machine.target, 60)}. "
+                             "Reports are saved on this computer.")]] if self.machine else [])
                    + [[], [("class:dim", "Arrow keys choose, Enter confirms, Tab completes, Esc goes back, "
                                          "Ctrl+D leaves.")],
                       [("class:dim", "Scroll with the mouse wheel, PgUp and PgDn, Home and End. "
                                      "Hold Shift while dragging to select text, or use /copy.")]])
         return self.folded()
 
+    # ------------------------------------------------------------ another machine
+
+    def cmd_remote(self, argument: str) -> Menu | None:
+        target, _, rest = argument.partition(" ")
+        if not target:
+            raise ValueError("Write a machine after /remote, such as /remote me@my-vm"
+                             + (". /remote off comes back to this computer." if self.machine else ""))
+        if target.lower() == "off":
+            return self.leave_machine()
+        machine = Machine(target)
+        machine.stopped = lambda: self.screen.stop or self.screen.closing
+        machine.on_lost = self.screen.app.invalidate
+        self._connect(machine)
+        if self.machine:
+            self.machine.close()
+        self.machine = machine
+        self.say(f"Now on {target}, in {machine.folder}. Commands with ! run there, and paths are read there. "
+                 "/remote off comes back.")
+        rest = rest.strip()
+        if rest.split(" ")[0] == "journal":
+            return self.cmd_journal(rest.removeprefix("journal").strip())
+        return self.load_there(rest) if rest else self.home()
+
+    def _connect(self, machine: Machine) -> None:
+        with self._scanning(fun.CONNECTING):
+            self._show_progress(f"{clean(machine.target, 60)} (Ctrl+C stops)", fun.CONNECTING)
+            try:
+                machine.connect()
+            except OSError:
+                if self.screen.stop:
+                    raise ValueError("Stopped. There is no connection.") from None
+                raise
+
+    def reconnect(self) -> None:
+        """Before anything is done there: a lost connection gets a second chance."""
+        if self.machine and not self.machine.connected:
+            self._connect(self.machine)
+
+    def leave_machine(self) -> Menu:
+        if not self.machine:
+            raise ValueError("You are on this computer already.")
+        self.machine.close()
+        left, self.machine = self.machine, None
+        self.say(f"Left {left.target}. You are back on this computer, in {shell.here()}."
+                 + (" The loaded logs stay." if self.case.loaded else ""))
+        return Menu("", [], self.main_buttons()) if self.case.loaded else self.home()
+
+    def _leave_button(self) -> Option:
+        return option(f"Leave {clean(self.machine.target, 30)}", self.leave_machine)
+
+    def load_there(self, text: str) -> Menu | None:
+        """Read files of the other machine. Raises ValueError when there are none by that name."""
+        try:
+            words = shlex.split(text)
+        except ValueError:  # an open quote
+            words = [text]
+        self.reconnect()
+        machine = self.machine
+        return self.load(lambda: self.case.add_remote(machine, words))
+
+    def _maybe_here(self, problem: ValueError, text: str) -> str:
+        """The path of a file that was dropped into the window belongs to this computer."""
+        return f"{problem}" + (". It is on this computer: type /remote off first, then try again."
+                               if split_paths(text) else "")
+
     # ------------------------------------------------------------ shell commands
+
+    @property
+    def root(self) -> bool:
+        """Do commands run as root, wherever they run now?"""
+        return self.machine.root if self.machine else self._here_is_root
 
     def cmd_shell(self, command: str) -> Menu | None:
         if not command:
             raise ValueError("Write a command after the !, such as !ls or !cd logs")
+        if self.machine and command in ("exit", "logout"):
+            return self.leave_machine()
+        self.reconnect()
+        if self.machine and shell.is_cd(command):
+            self.machine.change_folder(shell.cd_words(command))
+            return self.say(f"Now in {self.machine.folder} on {self.machine.target}")
         if shell.is_cd(command):
             return self.change_folder(shell.cd_target(command, self._last_folder))
         program = shell.full_screen_program(command)
         if program:
             raise ValueError(f"{program} needs a whole terminal. Run it in a normal terminal window.")
-        if shell.is_root() and not self._root_allowed:
+        machine = self.machine
+        if self.root and not (machine.root_allowed if machine else self._root_allowed):
             def allowed():
-                self._root_allowed = True
+                if machine:
+                    machine.root_allowed = True
+                else:
+                    self._root_allowed = True
                 return self.run_shell(command)
+            who = f"You are root on {clean(machine.target, 60)}" if machine else "logdetective runs as root"
             self._root_question = Menu(
-                f"logdetective runs as root, so this command would too: {clean(command, 200)}",
+                f"{who}, so this command would run as root: {clean(command, 200)}" if machine else
+                f"{who}, so this command would too: {clean(command, 200)}",
                 [], [option("Run it as root", allowed)])
             return self._root_question
         return self.run_shell(command)
@@ -685,7 +799,7 @@ class Shell:
         if self._output:
             self._output.forget()
         try:
-            output = shell.Kept(command)
+            output = shell.Kept(command, self.machine)
         except OSError:  # no room for a temporary file, just when df -h is needed most
             output = None
         self._output = output
@@ -695,13 +809,16 @@ class Shell:
                 command, self.width, lambda lines: self.print([[("", line)] for line in lines]),
                 lambda count: screen.show_status(f"Running {clean(command, 40)}: {count:,} lines, "
                                                  f"{time.monotonic() - began:.0f}s (Ctrl+C stops)"),
-                lambda: screen.stop or screen.closing, output)
+                lambda: screen.stop or screen.closing, output, self.machine)
         finally:
             screen.scanning = False
             screen.show_status("")
         if ended.survivor:
             self.say(f"It could not be stopped and still runs as process {ended.survivor}. Commands under another "
                      "user, such as with sudo, have to be stopped by that user.", "class:warn")
+        elif ended.unsure:
+            self.say(f"{self.machine.target} did not confirm that it was stopped, so it may still run there.",
+                     "class:warn")
         elif ended.stopped:
             self.say("Stopped.", "class:warn")
         elif ended.code:
@@ -710,8 +827,12 @@ class Shell:
                 self.say("Commands that ask for a password need a normal terminal window.", "class:dim")
         elif not ended.lines:
             self.say("No output.", "class:dim")
+        if self.machine and not self.machine.connected:
+            self.say(f"The connection to {self.machine.target} was lost. The next command connects again, and "
+                     "/remote off comes back to this computer.", "class:warn")
         if re.match(r"cd\b", command):
-            self.say(f"The folder is still {shell.here()}. Use !cd on its own to change it.", "class:dim")
+            folder = self.machine.folder if self.machine else shell.here()
+            self.say(f"The folder is still {folder}. Use !cd on its own to change it.", "class:dim")
         if output is None or not output.lines_of_log():
             if output:
                 output.forget()
@@ -740,8 +861,10 @@ class Shell:
 
     def folder_name(self) -> str:
         """The current folder, short enough for the status line."""
-        folder, home = shell.here(), os.path.expanduser("~")
-        if folder == home or folder.startswith(home + os.sep):
+        folder, home, sep = shell.here(), os.path.expanduser("~"), os.sep
+        if self.machine:
+            folder, home, sep = self.machine.folder, self.machine.home, "/"
+        if folder == home or folder.startswith(home + sep):
             folder = "~" + folder[len(home):]
         return folder if len(folder) <= 30 else "\u2026" + folder[-29:]
 
@@ -754,6 +877,8 @@ class Shell:
         if self.screen.in_shell_mode:
             return " Type a shell command, such as ls -lh or cd logs"
         return ("Type or paste a request ID" if self.waiting_for_id else
+                "Search, type a path there, or type /" if self.machine and self.case.loaded else
+                "Type a path there, ! and a command, or /" if self.machine else
                 "Search, drop another file, or type /" if self.case.loaded else
                 "Drop a file, paste logs, search, or type /")
 
@@ -792,7 +917,7 @@ class ShellCompleter(Completer):
             text = text.lstrip()
             start, word = last_word(text)
             found = []
-            if event.completion_requested and len(text) > 1:
+            if event.completion_requested and len(text) > 1 and not shell.machine:  # its files are not here
                 paths = self.folders if re.match(r"!\s*cd\b", text) else self.paths
                 for c in paths.get_completions(Document(word), event):
                     path = quoted(word + c.text)
@@ -825,7 +950,11 @@ class ShellCompleter(Completer):
                 return
             if command.name not in ("scan", "report", "case"):
                 return
+            if command.name == "scan" and shell.machine:
+                return
             text = rest
+        elif shell.machine:
+            return
         elif not looks_like_path(text) and not event.completion_requested:
             return
         word = text.lstrip("\"'")

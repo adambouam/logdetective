@@ -9,7 +9,8 @@ Claude agents develop and maintain this project. The owner decides what is built
 ## Rules that are never broken
 
 - **Logs are read-only.** Never write to, move or lock a file the user gave us.
-- **No network and no AI** in the program itself. Only the installers may download anything.
+- **No network and no AI** in the program itself. Only the installers may download anything. One exception: `/remote`
+  runs the user's own `ssh`, only to a machine they typed, never by itself.
 - **Bad input never crashes a scan.** Count what was skipped, and say why.
 - **Memory stays bounded**, whatever the size of the logs: counts and a few samples, never all entries.
 - **Log content is hostile.** Escape it in HTML, strip control characters in the terminal, and never run it.

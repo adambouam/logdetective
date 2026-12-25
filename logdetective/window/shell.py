@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from logdetective.output.report import _CONTROL
 from logdetective.reading.grep import GrepLines, is_grep
 from logdetective.reading.reader import _GENERIC_STEMS, LogReader, service_from_path
+from logdetective.reading.remote import AfterMark, Machine
 from logdetective.redact import EMAIL, IP, SECRET, redact
 
 HEAD = 1000  # lines shown at once; of longer output, the last lines follow at the end
@@ -48,6 +49,7 @@ class Ended:
     left_out: int
     stopped: bool
     survivor: int = 0  # process ID of a command that could not be stopped
+    unsure: bool = False  # another machine did not confirm that it was stopped
 
 
 def is_root() -> bool:
@@ -76,10 +78,15 @@ def is_cd(command: str) -> bool:
     return bool(_CD.fullmatch(command)) and not _COMPOUND.search(command)
 
 
+def cd_words(command: str) -> str:
+    """What stands after a plain cd."""
+    match = _CD.fullmatch(command)
+    return (match["folder"] or match["short"] or "").strip()
+
+
 def cd_target(command: str, before: str) -> str:
     """The folder a plain cd leads to. `before` is where 'cd -' goes."""
-    match = _CD.fullmatch(command)
-    wanted = (match["folder"] or match["short"] or "").strip()
+    wanted = cd_words(command)
     if WINDOWS:
         wanted = re.sub(r"^/d\s+", "", wanted, flags=re.I).strip('"')
     else:
@@ -108,10 +115,11 @@ class Kept:
 
     _file = None
 
-    def __init__(self, command: str):
+    def __init__(self, command: str, machine: Machine | None = None):
         self.command = command
-        self.folder = here()  # both must stay the same after a later !cd
-        self.service = service_of(command, self.folder)
+        self.machine = machine.label if machine else ""
+        self.folder = machine.folder if machine else here()  # both must stay the same after a later !cd
+        self.service = service_of(command, self.folder, not machine)
         self.added = self.forgotten = self.cut = False
         self.size = 0
         self._file = tempfile.TemporaryFile(buffering=0)  # its position is shared with read()
@@ -154,8 +162,9 @@ class Kept:
             yield from self._entries(reader, again)
 
     def _entries(self, reader, stream):
-        grep = GrepLines(self.folder) if is_grep(self.command) else None
-        yield from reader.read_stream(stream, f"!{self.command}", self.service, grep)
+        grep = GrepLines(self.folder, not self.machine) if is_grep(self.command) else None
+        name = f"{self.machine}: !{self.command}" if self.machine else f"!{self.command}"
+        yield from reader.read_stream(stream, name, self.service, grep, machine=self.machine)
 
 
 # Options without a value. After any other one, the next word is its value: "-n prod".
@@ -164,7 +173,7 @@ _READERS = {"cat", "zcat", "tail", "head", "less", "more", "type", "tac", "sort"
 _LOG_COMMANDS = {"docker", "podman", "kubectl", "oc", "nerdctl"}
 
 
-def service_of(command: str, folder: str) -> str:
+def service_of(command: str, folder: str, here: bool = True) -> str:
     """What a command is about: 'docker logs -t shop' -> shop. Never a secret from its options."""
     hidden = redact(command)
     for mark in (SECRET, EMAIL, IP):
@@ -198,14 +207,14 @@ def service_of(command: str, folder: str) -> str:
     if program == "journalctl":
         names = [unit.removesuffix(".service")] if unit else []
     elif program == "ssh" and len(names) > 1:
-        return service_of(" ".join(names[1:]), "/")  # its files are not here
+        return service_of(" ".join(names[1:]), "/", False)  # its files are not here
     elif program in _LOG_COMMANDS:
         after = names.index("logs") + 1 if "logs" in names else len(names)
         names = names[after:after + 1]
     elif is_grep(program + " "):
         names = names[1:]  # the first one is what it looks for
     if names and re.fullmatch(r"(?:[A-Za-z]:)?[\w.@/\\~+ -]{1,300}", names[-1]):
-        name = service_from_path(os.path.join(folder, names[-1]))
+        name = service_from_path(os.path.join(folder, names[-1]), here)
         if name.lower() not in _GENERIC_STEMS:
             return name
     return program
@@ -378,14 +387,33 @@ class _Job:
         self._api.CloseHandle(self._handle)
 
 
-def run(command: str, width: int, show, progress, stopped, kept: Kept | None = None) -> Ended:
+def _stop_there(process: subprocess.Popen) -> bool:
+    """End a command on another machine: our side closes its input, the other side ends it. False
+    when the machine did not confirm that."""
+    try:
+        process.stdin.close()
+    except OSError:
+        pass
+    try:
+        process.wait(4)
+        return process.returncode != 255  # this is what ssh says when the connection was lost
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        return False
+
+
+def run(command: str, width: int, show, progress, stopped, kept: Kept | None = None,
+        machine: Machine | None = None) -> Ended:
     """Run a command and hand over its output: `show(lines)` as it comes, `progress(count)` now and
     then. It ends early once `stopped()` is true. `kept` gets a copy of all output."""
-    process = _start(command, width)
-    try:
-        _left[process.pid] = _Job(process) if WINDOWS else process
-    except OSError:  # taskkill has to do
-        pass
+    process = machine.command(command, width) if machine else _start(command, width)
+    arrived = AfterMark(machine.mark) if machine else None
+    if not machine:  # one on another machine ends by itself once we are gone
+        try:
+            _left[process.pid] = _Job(process) if WINDOWS else process
+        except OSError:  # taskkill has to do
+            pass
     chunks: queue.Queue[bytes] = queue.Queue(maxsize=32)  # full while we are busy, so it has to wait
     finished, abandoned = threading.Event(), threading.Event()
 
@@ -410,7 +438,7 @@ def run(command: str, width: int, show, progress, stopped, kept: Kept | None = N
                 return
 
     threading.Thread(target=pump, daemon=True).start()
-    output, ended, quiet, reported, survivor = _Output(show, kept), False, 0, 0.0, 0
+    output, ended, quiet, reported, survivor, unsure = _Output(show, kept), False, 0, 0.0, 0, False
     try:
         while not stopped():
             if time.monotonic() - reported > 0.1:
@@ -429,7 +457,7 @@ def run(command: str, width: int, show, progress, stopped, kept: Kept | None = N
                 if quiet > 5:
                     break
                 continue
-            output.feed(data)
+            output.feed(arrived.feed(data) if arrived else data)
             ended = not data
             time.sleep(0.0005)  # whatever it prints, the window gets a turn
         was_stopped = stopped()
@@ -439,14 +467,20 @@ def run(command: str, width: int, show, progress, stopped, kept: Kept | None = N
     finally:
         try:
             if was_stopped:
-                survivor = 0 if _stop(process) else process.pid
+                if machine:
+                    unsure = not _stop_there(process)
+                else:
+                    survivor = 0 if _stop(process) else process.pid
                 time.sleep(0.05)
                 for _ in range(chunks.qsize()):  # last words, such as the statistics of ping
-                    output.feed(chunks.get())
+                    data = chunks.get()
+                    output.feed(arrived.feed(data) if arrived and data else data)
                 abandoned.set()
         finally:
             finished.set()
-        if not WINDOWS and process.poll() is not None and not _is_alive(process.pid):
+            if machine:
+                process.stdin.close()
+        if not machine and not WINDOWS and process.poll() is not None and not _is_alive(process.pid):
             _left.pop(process.pid, None)
     left_out = output.close()
-    return Ended(process.poll() or 0, output.count, left_out, was_stopped, survivor)
+    return Ended(process.poll() or 0, output.count, left_out, was_stopped, survivor, unsure)

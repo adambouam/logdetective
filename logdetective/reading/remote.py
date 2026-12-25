@@ -1,0 +1,484 @@
+"""Work on another machine through the user's own ssh program. Nothing is installed or written there.
+
+Every script goes to a plain `sh` on the machine through its input, so no login shell and no Windows
+command line can change its quoting. The input then stays open: when it closes, for whatever reason,
+the script ends what it started. Ending ssh alone would leave a command running over there.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import re
+import secrets
+import select
+import shlex
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+from collections.abc import Iterator
+
+WINDOWS = os.name == "nt"
+OPTIONS = ("BatchMode=yes", "ConnectTimeout=10", "ServerAliveInterval=5", "ServerAliveCountMax=3", "LogLevel=ERROR",
+           "RequestTTY=no", "RemoteCommand=none", "ClearAllForwardings=yes")
+BATCH_FILES, BATCH_BYTES = 500, 40_000  # for one tar: all names have to fit into a pipe of 64 KB
+MAX_GREETING = 1 << 20  # bytes that a login may print before our script starts
+MAX_MESSAGES = 200_000
+_TARGET = re.compile(r"(?!-)[\w.%:@/\[\]-]{1,300}", re.A)
+_WILDCARD = re.compile(r"([*?]|\[[\w!^.-]+\])", re.A)
+
+# Files that never hold readable log lines are not even sent: some are huge.
+_USELESS = ((re.compile(r"\.journal~?$"), "systemd journal file, read the journal with /journal"),
+            (re.compile(r"(?:^|/)(?:lastlog|faillog|[wb]tmp)(?:[-.]\d+)*$"), "binary file, skipped"),
+            (re.compile(r"\.(?:xz|bz2|zst|zip|7z)$"), "this compression is not supported, unpack it first"))
+
+_WRAPPER = r"""{
+exec 3<&0
+printf '\n%s\n' MARK
+$(command -v setsid || echo env) sh -c BODY </dev/null 3<&- &
+child=$!
+(cat <&3; kill -TERM -$child || kill -TERM $child; sleep 2; kill -KILL -$child || kill -KILL $child) >/dev/null 2>&1 &
+watcher=$!
+wait $child 2>/dev/null
+code=$?
+kill $watcher 2>/dev/null
+if kill -0 -$child 2>/dev/null; then
+    sleep 1; kill -TERM -$child 2>/dev/null; sleep 0.2 || sleep 1
+    if kill -0 -$child 2>/dev/null; then sleep 1; kill -KILL -$child 2>/dev/null; fi
+fi 2>/dev/null
+END
+exit $code
+}
+"""
+_HELLO = r"""{
+printf '\n%s\n' MARK
+pwd
+printf '%s\n' "$HOME" "$(id -u)" "$(date +%s)" "$(command -v journalctl)"
+exec cat
+}
+"""
+_FIND = r"""
+for p; do
+    shift
+    if [ -d "$p" ]; then q=$(cd -- "$p" 2>/dev/null && pwd) && p=$q
+    elif [ ! -e "$p" ]; then printf 'm%s\0' "$p"; continue
+    fi
+    case $p in /*) ;; *) p=$PWD/${p#./} ;; esac
+    set -- "$@" "$p"
+done
+[ $# -gt 0 ] || exit 0
+find -H "$@" \( -type f -o -type l \) -exec sh -c 'for f; do
+    if [ ! -L "$f" ]; then printf "f%s\0" "$f"
+    elif [ -f "$f" ]; then printf "l%s\0r%s\0" "$f" "$(readlink -f "$f")"
+    fi
+done' sh {} +
+"""
+
+
+class RemoteError(ConnectionError):
+    """The machine cannot be reached or did not do what was asked. The text is for the user."""
+
+
+class Machine:
+    """Another computer. `folder` is the current folder there."""
+
+    def __init__(self, target: str):
+        if not _TARGET.fullmatch(target):
+            raise ValueError(f"'{target}' is not a machine. Write for example /remote me@my-vm")
+        self.target = target
+        self.label = target.removeprefix("ssh://").rpartition("@")[2]  # in front of its files
+        self.folder = self.home = self.previous = ""
+        self.root = self.root_allowed = self.has_journal = False
+        self.clock = 0.0  # seconds its clock is ahead of ours
+        self.stopped = lambda: False  # asked again and again: does the user want to stop?
+        self.on_lost = lambda: None
+        self.mark = f"logdetective-{secrets.token_hex(8)}"
+        self._link: Running | None = None
+        self._sockets = ""
+
+    # ------------------------------------------------------------ the connection
+
+    @property
+    def connected(self) -> bool:
+        return self._link is not None and self._link.process.poll() is None
+
+    def connect(self) -> None:
+        """Log in, and stay logged in. On Linux everything else then shares this connection."""
+        self.close()
+        if not WINDOWS:  # the ssh of Windows cannot share one
+            folder = tempfile.mkdtemp(prefix="logdetective-")
+            if len(folder) < 80:  # the system allows about 100 characters
+                self._sockets = folder
+            else:
+                os.rmdir(folder)
+        try:
+            link = Running(self, _HELLO.replace("MARK", self.mark), ("ControlMaster=yes",) if self._sockets else ())
+            self._link = link  # from here on, close() ends it
+            answers = [link.stdout.readline(65536).decode("utf-8", "surrogateescape").rstrip("\n") for _ in range(5)]
+            folder, self.home, user, clock, journalctl = answers
+            if not folder.startswith("/") or not clock.isdigit():
+                raise RemoteError(f"{self.target} gave no usable answer. It has to be a Linux machine.")
+        except BaseException:
+            self.close()
+            raise
+        self.folder = self.folder or folder  # stays the same when connecting again
+        self.root, self.has_journal = user == "0", bool(journalctl)
+        ahead = float(clock) - time.time()
+        self.clock = ahead if abs(ahead) > 5 else 0.0  # it told us whole seconds only
+        link.watched.set()
+        threading.Thread(target=self._wait_for_end, args=(link,), daemon=True).start()
+
+    def _wait_for_end(self, link: Running) -> None:
+        try:
+            while link.stdout.read(4096):
+                pass
+            link.process.wait()
+        except (OSError, ValueError):  # closed by us
+            pass
+        if self._link is link:
+            self.on_lost()
+
+    def close(self) -> None:
+        link, self._link = self._link, None
+        if link:
+            link.close()
+        if self._sockets:
+            shutil.rmtree(self._sockets, ignore_errors=True)
+            self._sockets = ""
+
+    def popen(self, options=(), **streams) -> subprocess.Popen:
+        ssh = [w.replace('"', "") if WINDOWS else w
+               for w in shlex.split(os.environ.get("LOGDETECTIVE_SSH") or "ssh", posix=not WINDOWS)]
+        options = [*OPTIONS, *options]
+        if self._sockets:
+            options.append(f"ControlPath={self._sockets.replace('%', '%%')}/s")
+        command = [*ssh, *(word for o in options for word in ("-o", o)), self.target, "sh"]
+        # In a session of its own, ssh finds no terminal to ask questions on.
+        flags = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if WINDOWS
+                 else {"start_new_session": True})
+        try:
+            return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **flags, **streams)
+        except FileNotFoundError:
+            raise RemoteError(f"The program {ssh[0]} is missing on this computer.") from None
+
+    # ------------------------------------------------------------ running something there
+
+    def run(self, body: str) -> Running:
+        """Run our own script there, at low priority. Use it in a `with` block."""
+        # Through a variable: the nice of newer systems refuses arguments with bytes that are no UTF-8.
+        body = f"export LC_ALL=C SCRIPT={shlex.quote(body)}\nexec nice sh -c 'eval \"$SCRIPT\"'"
+        return Running(self, self._wrapped(body, f"printf '\\n%s %s\\n' {self.mark} $code >&2"))
+
+    def command(self, command: str, width: int) -> subprocess.Popen:
+        """Start a command of the user there. Its output follows after the mark."""
+        body = (f"cd -- {shlex.quote(self.folder)} || exit 1\n"
+                f"export PAGER=cat GIT_PAGER=cat SYSTEMD_PAGER=cat COLUMNS={width}\n"
+                f'exec "${{SHELL:-/bin/sh}}" -c {shlex.quote(command)} 2>&1')
+        process = self.popen(stderr=subprocess.STDOUT, bufsize=0)
+        _send(process, self._wrapped(body, ":"))
+        return process
+
+    def _wrapped(self, body: str, end: str) -> str:
+        parts = {"MARK": self.mark, "BODY": shlex.quote(body), "END": end}
+        return re.sub(r"\b(?:MARK|BODY|END)\b", lambda m: parts[m[0]], _WRAPPER)
+
+    def change_folder(self, wanted: str) -> None:
+        """`wanted` is what the user typed after cd; the shell there expands it."""
+        if wanted == "-":
+            if not self.previous:
+                raise ValueError("There is no earlier folder to go back to.")
+            wanted = shlex.quote(self.previous)
+        with self.run(f"unset CDPATH\ncd -- {shlex.quote(self.folder)} 2>/dev/null\ncd {wanted}\n"
+                      "[ $? = 0 ] || exit 1\npwd") as running:
+            folder = running.stdout.read(65536).decode("utf-8", "surrogateescape").rstrip("\n")
+            code, said = running.wait(), running.messages()
+        if code is None:
+            raise RemoteError(said)
+        if code or not folder:
+            last = said.splitlines()[-1] if said else "there is no such folder"
+            raise ValueError(re.sub(r"^(?:.*cd: |sh: (?:line )?\d+: )", "", last))
+        self.previous, self.folder = self.folder, folder
+
+    # ------------------------------------------------------------ files
+
+    def find(self, words: list[str]) -> tuple[list[tuple[str, str]], list[str], list[str]]:
+        """The files that paths, folders and wildcards mean there. Returns (path, real path) of each,
+        the words that mean nothing, and warnings."""
+        choices = []
+        for word in words:
+            exact, open_ = _quoted(word, wildcards=False), _quoted(word)
+            choices.append(f'set -- "$@" {exact}' if exact == open_ else
+                           f'if [ -e {exact} ]; then set -- "$@" {exact}; else set -- "$@" {open_}; fi')
+        found, missing, link = {}, [], ""
+        with self.run("\n".join([f"cd -- {shlex.quote(self.folder)} || exit 1", "set --", *choices, _FIND])) as running:
+            for item in _split(running.stdout):
+                kind, path = item[:1], item[1:]
+                if kind == "m":
+                    missing.append(path)
+                elif kind == "l":
+                    link = path
+                elif kind == "r":
+                    found.setdefault(path, link)
+                elif kind == "f":
+                    found[path] = path  # the file itself rather than a link to it
+            code, said = running.wait(), running.messages()
+        if code is None:
+            raise RemoteError(said)
+        if code and not found and not missing and "ermission denied" not in said:
+            raise RemoteError(f"{self.label}: {said.splitlines()[-1] if said else 'the search for files failed'}")
+        closed = re.findall(r"^find: (.+): Permission denied$", said, re.M)
+        warnings = [f"cannot read folder: {self.label}:" + c.strip("'`\"") + " (no permission)" for c in closed]
+        return sorted((path, real) for real, path in found.items()), missing, warnings
+
+
+class Running:
+    """A script that runs on a machine. Leaving the `with` block ends it, there too."""
+
+    def __init__(self, machine: Machine, script: str, options=()):
+        self.machine = machine
+        self.watched = threading.Event()  # set when nobody has to watch for Ctrl+C any more
+        self._errors = tempfile.TemporaryFile()
+        try:
+            self.process = machine.popen(options, stderr=self._errors, bufsize=0)
+        except BaseException:
+            self._errors.close()
+            raise
+        self._stopped = threading.Event()
+        self.stdout = io.BufferedReader(_Output(self.process.stdout.fileno(), self._stopped, self.watched), 1 << 16)
+        threading.Thread(target=self._watch, daemon=True).start()
+        try:
+            _send(self.process, script)
+            self._skip_greeting()
+        except BaseException:
+            self.close()
+            raise
+
+    def _watch(self) -> None:
+        """Reading waits for as long as the connection hangs, so somebody else has to look for Ctrl+C."""
+        while not self.watched.wait(0.1):
+            if self.machine.stopped():
+                self._stopped.set()
+                self.process.kill()
+                return
+
+    def _skip_greeting(self) -> None:
+        mark, seen = f"{self.machine.mark}\n".encode(), 0
+        while seen < MAX_GREETING:
+            line = self.stdout.readline(65536)
+            if line == mark:
+                return
+            if not line:
+                break
+            seen += len(line)
+        self.process.kill()
+        self.process.wait()
+        raise RemoteError(_explained(self.machine.target, self._said()))
+
+    def wait(self) -> int | None:
+        """The exit code of the script, or None when the connection was lost before its end."""
+        self.process.wait()
+        end = re.search(rf"^{self.machine.mark} (\d+)$", self._said(), re.M)
+        return int(end[1]) if end else None
+
+    def messages(self) -> str:
+        """What the script complained about, once it has ended."""
+        said = self._said()
+        if self.machine.mark not in said:
+            return f"the connection to {self.machine.label} was lost"
+        return said[:said.rindex(self.machine.mark)].strip()
+
+    def _said(self) -> str:
+        size = self._errors.seek(0, os.SEEK_END)
+        self._errors.seek(max(0, size - MAX_MESSAGES))
+        return self._errors.read().decode("utf-8", "surrogateescape").replace("\r\n", "\n")
+
+    def close(self) -> None:
+        self.watched.set()
+        self.process.kill()
+        for stream in (self.process.stdin, self.stdout, self.process.stdout):
+            try:
+                stream.close()
+            except OSError:
+                pass
+        self.process.wait()
+        self._errors.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class _Output(io.RawIOBase):
+    """What a script prints. On a shared connection the pipe stays open after ssh was killed, because
+    another ssh holds it too. So reading looks by itself whether it has to stop."""
+
+    def __init__(self, pipe: int, stopped: threading.Event, unwatched: threading.Event):
+        self._pipe, self._stopped, self._unwatched = pipe, stopped, unwatched
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        while not WINDOWS and not select.select([self._pipe], [], [], None if self._unwatched.is_set() else 0.1)[0]:
+            if self._stopped.is_set():
+                return 0
+        data = os.read(self._pipe, len(buffer))
+        buffer[:len(data)] = data
+        return len(data)
+
+
+class Files:
+    """Files of a machine as a source of entries. They are read again for tracing and /reload,
+    also after leaving the machine."""
+
+    def __init__(self, machine: Machine, paths: list[str]):
+        self.machine, self.paths = machine, paths
+
+    def read(self, reader) -> Iterator:
+        wanted = []
+        for path in self.paths:
+            reason = next((text for pattern, text in _USELESS if pattern.search(path)), "")
+            if reason:
+                reader.unread(self._name(path), reason, self.machine.label)
+            else:
+                wanted.append(path)
+        lost = ""
+        for batch in _batches(wanted):
+            if not lost:
+                lost = yield from self._read(reader, batch)
+            else:
+                self._unread(reader, batch, lost)
+
+    def _name(self, path: str) -> str:
+        return f"{self.machine.label}:{path}"
+
+    def _unread(self, reader, paths, reason: str) -> None:
+        for path in paths:
+            reader.unread(self._name(path), f"cannot read: {reason}", self.machine.label, failed=True)
+
+    def _read(self, reader, paths: list[str]):
+        """Read them as one stream of tar, which is never unpacked. Returns why the rest is lost, or ''."""
+        waiting, lost, said, code = {p.lstrip("/"): p for p in paths}, "", "", None
+        try:
+            with self.machine.run("exec tar -chf - " + " ".join(map(shlex.quote, paths))) as running:
+                try:
+                    with tarfile.open(fileobj=running.stdout, mode="r|", encoding="utf-8") as archive:
+                        for member in archive:
+                            path = waiting.pop(member.name, None)
+                            if path and member.isreg():  # not a second name of a file that was read already
+                                yield from reader.read_stream(
+                                    io.BufferedReader(_Member(archive.extractfile(member)), 1 << 16),
+                                    self._name(path), mtime=member.mtime, machine=self.machine.label)
+                except tarfile.TarError:  # cut off, or no archive at all; the exit code tells why
+                    pass
+                while running.stdout.read(65536):  # tar fills up its last block
+                    pass
+                code, said = running.wait(), running.messages()
+                if code is None:
+                    lost = said
+        except OSError as exc:
+            lost = str(exc)
+        if lost:
+            reader.progress()  # raises when it was the user who ended it
+            self._unread(reader, waiting.values(), lost)
+            return lost
+        refused = [line for line in said.splitlines() if "ermission denied" in line]
+        for path in waiting.values():
+            denied = any(f"{path}:" in line or f"{path}'" in line for line in refused)
+            reader.unread(self._name(path), "cannot read: " + (
+                "Permission denied" if denied else "tar is missing on that machine" if code == 127 else
+                "it is gone or cannot be opened"), self.machine.label, failed=True, denied=denied)
+        return ""
+
+
+class _Member(io.RawIOBase):
+    """One file inside the stream. Python's own object for it lacks what a text reader asks for."""
+
+    def __init__(self, file):
+        self._file = file
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        try:
+            data = self._file.read(len(buffer))
+        except tarfile.TarError:
+            raise ConnectionError("the connection was lost") from None
+        buffer[:len(data)] = data
+        return len(data)
+
+
+class AfterMark:
+    """Takes away what a login prints before the output of a command starts."""
+
+    def __init__(self, mark: str):
+        self._mark, self._before, self.seen = f"\n{mark}\n".encode(), b"", False
+
+    def feed(self, data: bytes) -> bytes:
+        """`data` is empty at the end. If the mark never came, ssh has said why."""
+        if self.seen:
+            return data
+        self._before += data
+        at = self._before.find(self._mark)
+        if at < 0:
+            self._before = self._before[-MAX_GREETING:]
+            return b"" if data else self._before
+        self.seen = True
+        return self._before[at + len(self._mark):]
+
+
+def _send(process: subprocess.Popen, script: str) -> None:
+    data = script.encode("utf-8", "surrogateescape")
+    try:
+        while data:
+            data = data[process.stdin.write(data):]
+    except OSError:  # ssh has ended already, and its message says why
+        pass
+
+
+def _batches(paths: list[str]) -> Iterator[list[str]]:
+    batch, size = [], 0
+    for path in paths:
+        length = len(shlex.quote(path).encode("utf-8", "surrogateescape"))
+        if batch and (len(batch) == BATCH_FILES or size + length > BATCH_BYTES):
+            yield batch
+            batch, size = [], 0
+        batch.append(path)
+        size += length
+    if batch:
+        yield batch
+
+
+def _split(stream) -> Iterator[str]:
+    """Texts that end with a zero byte."""
+    rest = b""
+    while data := stream.read(65536):
+        *items, rest = (rest + data).split(b"\0")
+        for item in items:
+            yield item.decode("utf-8", "surrogateescape")
+
+
+def _quoted(word: str, wildcards: bool = True) -> str:
+    """A path for the shell there, which may only expand ~ and wildcards in it."""
+    home = re.match(r"~[\w.-]*(?=/|$)", word, re.A)
+    start = home[0] if home else ""
+    parts = _WILDCARD.split(word[len(start):]) if wildcards else [word[len(start):]]
+    return start + "".join(part if i % 2 else shlex.quote(part) for i, part in enumerate(parts) if part) or "''"
+
+
+def _explained(target: str, said: str) -> str:
+    """The message of ssh, with what to do about it."""
+    if "ost key verification failed" in said or "HOST IDENTIFICATION HAS CHANGED" in said:
+        return (f"This computer does not know {target} yet, or it has changed. Run this once in a normal terminal "
+                f"and check what it asks: ssh {target}")
+    if "Permission denied" in said:
+        return (f"{target} did not accept your key. The window cannot ask for a password, so set up a key in a "
+                f"normal terminal: ssh-copy-id {target}")
+    lines = [line for line in said.splitlines() if line.strip()]
+    return f"Cannot connect to {target}: {lines[-1].strip()}" if lines else f"{target} did not answer."

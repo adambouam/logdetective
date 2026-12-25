@@ -256,7 +256,7 @@ class Hints(InFolder):
     def test_the_group_that_may_read_a_file(self):
         import grp
         other = next(g for g in grp.getgrall() if g.gr_gid and g.gr_gid not in os.getgroups())
-        stats = mock.Mock(denied=True, journal=False, path="x")
+        stats = mock.Mock(denied=True, journal=False, path="x", machine="")
         with mock.patch.object(hints.os, "stat", return_value=mock.Mock(st_mode=0o100640, st_gid=other.gr_gid)), \
                 mock.patch.object(hints.os, "geteuid", return_value=1000):
             self.assertIn(f"usermod -aG {other.gr_name} ", hints.access([stats], [], ["x"]))

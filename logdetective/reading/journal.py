@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+
+from logdetective.reading.remote import Machine
 
 FIELDS = "MESSAGE,PRIORITY,SYSLOG_IDENTIFIER,SYSLOG_PID,_PID,_SYSTEMD_UNIT,UNIT,_COMM,CONTAINER_NAME"
 DEFAULT_PERIOD = "24h"
@@ -24,6 +27,7 @@ _SECONDS = {"m": 60, "min": 60, "h": 3600, "d": 86400, "w": 7 * 86400}
 class Journal:
     name: str
     arguments: tuple[str, ...]  # fixed start and end, so reading again gives the same entries
+    machine: Machine | None = None  # None is this computer
 
     @contextmanager
     def open(self, choose_fields: bool = True):
@@ -31,6 +35,10 @@ class Journal:
         command = ["journalctl", "--output=json", "--all", "--no-pager", *self.arguments]
         if choose_fields:  # about a third of the data; unknown to systemd before 2017
             command.append(f"--output-fields={FIELDS}")
+        if self.machine:
+            with self.machine.run(f"exec {shlex.join(command)}") as running:
+                yield running, running.messages
+            return
         with tempfile.TemporaryFile() as errors:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                        stderr=errors, env={**os.environ, "LC_ALL": "C"})
@@ -49,18 +57,19 @@ def available() -> bool:
     return shutil.which("journalctl") is not None
 
 
-def period(text: str) -> Journal:
+def period(text: str, machine: Machine | None = None) -> Journal:
     """'30m', '2h', '7d' or 'boot' (since the machine started)."""
     match = PERIOD.fullmatch(text.strip())
     if not match:
         raise ValueError(f"'{text}' is not a period. Use for example 30m, 2h, 7d or boot.")
-    now = time.time()
+    now = time.time() + (machine.clock if machine else 0)
+    where = f"{machine.label}: " if machine else ""
     until = f"--until=@{int(now) + 1}"
     if not match[1]:
-        return Journal("system journal (this boot)", ("--boot", until))
+        return Journal(f"{where}system journal (this boot)", ("--boot", until), machine)
     seconds = float(match[1]) * _SECONDS[match[2].lower()]
-    return Journal(f"system journal (last {match[1]}{match[2].lower()})",
-                   (f"--since=@{max(0, int(now - seconds))}", until))
+    return Journal(f"{where}system journal (last {match[1]}{match[2].lower()})",
+                   (f"--since=@{max(0, int(now - seconds))}", until), machine)
 
 
 def service_of(data: dict) -> str:
