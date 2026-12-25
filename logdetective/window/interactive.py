@@ -76,6 +76,7 @@ class Shell:
         self._last_folder = ""  # where '!cd -' goes
         self.machine: Machine | None = None  # where commands run and paths are, or None for this computer
         self._here_is_root = shell.is_root()  # worth knowing before running a shell command
+        self._connecting: Machine | None = None
         self._root_allowed = False
         self._root_question: Menu | None = None  # belongs to one command, so it is asked and forgotten
         self.typed_commands: set[str] = set()  # they may be repeated from the history
@@ -153,8 +154,8 @@ class Shell:
                 self.screen.close()
                 return
             shell.stop_all()  # the terminal is gone, so there is no window to close
-            if self.machine:
-                self.machine.close()
+            for machine in filter(None, (self.machine, self._connecting)):
+                machine.close()
             signal.signal(number, signal.SIG_DFL)
             os.kill(os.getpid(), number)
 
@@ -279,20 +280,25 @@ class Shell:
             return command.run(rest.strip())
         if text.lower() in ("exit", "quit", "help", "?"):
             return self.commands["help" if text.lower() in ("help", "?") else "exit"].run("")
-        if waiting and not (re.search(r"[\\/.*]", text) and split_paths(text)):
+        like_a_path = re.search(r"[\\/.*]", text)
+        if waiting and not (like_a_path and (self.machine.connected if self.machine else split_paths(text))):
             return self.cmd_trace(text)
         if text.isdigit() and 0 < int(text) <= len(self.menu.items):
             return self.menu.items[int(text) - 1].action()
 
         # Once logs are loaded, a bare word is a search even if a file has that name.
         if self.machine:
-            if not looks_like_log(text) and (not self.case.loaded or re.search(r"[/.*]", text)):
+            surely = looks_like_path(text) or not self.case.loaded
+            # Without a connection a search must not have to wait for one.
+            if not looks_like_log(text) and (surely or like_a_path and self.machine.connected):
                 try:
-                    return self.load_there(text)
-                except ValueError as exc:
-                    if looks_like_path(text) or not self.case.loaded:
+                    return self.load_there(text, all_of_them=True)
+                except ValueError as exc:  # there are no such files
+                    if waiting:
+                        return self.cmd_trace(text)
+                    if surely:
                         raise ValueError(self._maybe_here(exc, text)) from None
-        elif not self.case.loaded or re.search(r"[\\/.*]", text):
+        elif not self.case.loaded or like_a_path:
             paths = split_paths(text)
             if paths:
                 return self.load(lambda: self.case.add_files(paths))
@@ -708,6 +714,7 @@ class Shell:
         if self.machine:
             self.machine.close()
         self.machine = machine
+        self._outdated = True  # earlier menus belong to where we were
         self.say(f"Now on {target}, in {machine.folder}. Commands with ! run there, and paths are read there. "
                  "/remote off comes back.")
         rest = rest.strip()
@@ -716,14 +723,13 @@ class Shell:
         return self.load_there(rest) if rest else self.home()
 
     def _connect(self, machine: Machine) -> None:
-        with self._scanning(fun.CONNECTING):
-            self._show_progress(f"{clean(machine.target, 60)} (Ctrl+C stops)", fun.CONNECTING)
-            try:
+        self._connecting = machine
+        try:
+            with self._scanning(fun.CONNECTING):
+                self._show_progress(f"{clean(machine.target, 60)} (Ctrl+C stops)", fun.CONNECTING)
                 machine.connect()
-            except OSError:
-                if self.screen.stop:
-                    raise ValueError("Stopped. There is no connection.") from None
-                raise
+        finally:
+            self._connecting = None
 
     def reconnect(self) -> None:
         """Before anything is done there: a lost connection gets a second chance."""
@@ -735,6 +741,7 @@ class Shell:
             raise ValueError("You are on this computer already.")
         self.machine.close()
         left, self.machine = self.machine, None
+        self._outdated = True
         self.say(f"Left {left.target}. You are back on this computer, in {shell.here()}."
                  + (" The loaded logs stay." if self.case.loaded else ""))
         return Menu("", [], self.main_buttons()) if self.case.loaded else self.home()
@@ -742,15 +749,20 @@ class Shell:
     def _leave_button(self) -> Option:
         return option(f"Leave {clean(self.machine.target, 30)}", self.leave_machine)
 
-    def load_there(self, text: str) -> Menu | None:
-        """Read files of the other machine. Raises ValueError when there are none by that name."""
+    def load_there(self, text: str, all_of_them: bool = False) -> Menu | None:
+        """Read files of the other machine. Raises ValueError when there are none by that name, or not
+        `all_of_them`."""
         try:
             words = shlex.split(text)
         except ValueError:  # an open quote
             words = [text]
         self.reconnect()
-        machine = self.machine
-        return self.load(lambda: self.case.add_remote(machine, words))
+        machine, outdated = self.machine, self._outdated
+        try:
+            return self.load(lambda: self.case.add_remote(machine, words, all_of_them))
+        except (ValueError, OSError):  # nothing was loaded, so the menus still fit
+            self._outdated = outdated
+            raise
 
     def _maybe_here(self, problem: ValueError, text: str) -> str:
         """The path of a file that was dropped into the window belongs to this computer."""
@@ -771,7 +783,8 @@ class Shell:
             return self.leave_machine()
         self.reconnect()
         if self.machine and shell.is_cd(command):
-            self.machine.change_folder(shell.cd_words(command))
+            with self._scanning(fun.MOVING):
+                self.machine.change_folder(shell.cd_words(command))
             return self.say(f"Now in {self.machine.folder} on {self.machine.target}")
         if shell.is_cd(command):
             return self.change_folder(shell.cd_target(command, self._last_folder))

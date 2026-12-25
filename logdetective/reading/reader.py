@@ -165,6 +165,7 @@ class FileStats:
     assumed_date: int = 0  # lines with only a time of day
     unclear_dates: int = 0  # lines dated like 05/06/2026
     machine: str = ""  # where it is, unless on this computer
+    lost: bool = False  # that machine could not be reached, or not until the end
 
     @property
     def skipped(self) -> int:
@@ -272,13 +273,14 @@ class LogReader:
                 with journal.open(choose_fields) as (process, messages):
                     stream = io.TextIOWrapper(process.stdout, "utf-8", "replace", newline="\n")
                     yield from self._entries(stream, TimeParser(self.tz), stats)
-                    failed, said = process.wait() != 0, messages()
+                    code, said = process.wait(), messages()
+                failed, stats.lost = code != 0, code is None  # None: another machine never told the end
                 if failed:
                     self.progress()  # perhaps it was the user who ended it
                 if not (failed and "output-fields" in said):
                     break
         except OSError as exc:
-            stats.failed = True
+            stats.failed, stats.lost = True, journal.machine is not None
             stats.problem = ("this system has no systemd journal (journalctl is missing)"
                              if isinstance(exc, FileNotFoundError) else f"cannot read: {exc}")
             return
@@ -300,9 +302,11 @@ class LogReader:
         if self._on_progress:
             self._on_progress(self.stats[-1] if self.stats else FileStats("the files"))
 
-    def unread(self, name: str, problem: str, machine: str, failed: bool = False, denied: bool = False) -> None:
+    def unread(self, name: str, problem: str, machine: str, failed: bool = False, denied: bool = False,
+               lost: bool = False) -> None:
         """Note a file of another machine that could not be read, and why."""
-        self.stats.append(FileStats(name, problem=problem, machine=machine, failed=failed, denied=denied))
+        self.stats.append(FileStats(name, problem=problem, machine=machine, failed=failed, denied=denied,
+                                    lost=lost))
 
     def read_text(self, text: str, name: str) -> Iterator[Entry]:
         """Read log lines that were pasted rather than stored in a file."""

@@ -23,10 +23,11 @@ from collections.abc import Iterator
 
 WINDOWS = os.name == "nt"
 OPTIONS = ("BatchMode=yes", "ConnectTimeout=10", "ServerAliveInterval=5", "ServerAliveCountMax=3", "LogLevel=ERROR",
-           "RequestTTY=no", "RemoteCommand=none", "ClearAllForwardings=yes")
+           "ControlPersist=no", "RequestTTY=no", "RemoteCommand=none", "ClearAllForwardings=yes")
 BATCH_FILES, BATCH_BYTES = 500, 40_000  # for one tar: all names have to fit into a pipe of 64 KB
 MAX_GREETING = 1 << 20  # bytes that a login may print before our script starts
 MAX_MESSAGES = 200_000
+MAX_HEADER = 1 << 20  # bytes of one header of tar, such as a very long name
 _TARGET = re.compile(r"(?!-)[\w.%:@/\[\]-]{1,300}", re.A)
 _WILDCARD = re.compile(r"([*?]|\[[\w!^.-]+\])", re.A)
 
@@ -60,21 +61,33 @@ printf '%s\n' "$HOME" "$(id -u)" "$(date +%s)" "$(command -v journalctl)"
 exec cat
 }
 """
+# Tells for each path what it is: m = missing, f = a file, l and r = a link to a file and its real path.
+# Folders are written without links and "..", so that each file has one name only.
 _FIND = r"""
-for p; do
-    shift
-    if [ -d "$p" ]; then q=$(cd -- "$p" 2>/dev/null && pwd) && p=$q
-    elif [ ! -e "$p" ]; then printf 'm%s\0' "$p"; continue
-    fi
-    case $p in /*) ;; *) p=$PWD/${p#./} ;; esac
-    set -- "$@" "$p"
-done
-[ $# -gt 0 ] || exit 0
-find -H "$@" \( -type f -o -type l \) -exec sh -c 'for f; do
-    if [ ! -L "$f" ]; then printf "f%s\0" "$f"
-    elif [ -f "$f" ]; then printf "l%s\0r%s\0" "$f" "$(readlink -f "$f")"
-    fi
-done' sh {} +
+folder= shown=
+look() {
+    for p; do
+        if [ -d "$p" ]; then
+            p=$(cd -- "$p" 2>/dev/null && pwd -P || printf %s "$p")
+            find "$p" ! -type d -exec sh -c 'for f; do
+                if [ ! -L "$f" ]; then printf "f%s\0" "$f"
+                elif [ ! -d "$f" ]; then printf "l%s\0r%s\0" "$f" "$(readlink -f "$f")"
+                fi
+            done' sh {} +
+            continue
+        elif [ ! -e "$p" ] && [ ! -L "$p" ]; then printf 'm%s\0' "$p"; continue
+        fi
+        case $p in */*) ;; *) p=./$p ;; esac
+        if [ "$folder" != "${p%/*}/" ]; then
+            folder=${p%/*}/
+            shown=$(cd -- "$folder" && pwd -P)
+        fi
+        name=${shown%/}/${p##*/}
+        if [ -L "$p" ]; then printf 'l%s\0r%s\0' "$name" "$(readlink -f "$name")"
+        else printf 'f%s\0' "$name"
+        fi
+    done
+}
 """
 
 
@@ -210,10 +223,10 @@ class Machine:
         choices = []
         for word in words:
             exact, open_ = _quoted(word, wildcards=False), _quoted(word)
-            choices.append(f'set -- "$@" {exact}' if exact == open_ else
-                           f'if [ -e {exact} ]; then set -- "$@" {exact}; else set -- "$@" {open_}; fi')
+            choices.append(f"look {exact}" if exact == open_ else
+                           f"if [ -e {exact} ]; then look {exact}; else look {open_}; fi")
         found, missing, link = {}, [], ""
-        with self.run("\n".join([f"cd -- {shlex.quote(self.folder)} || exit 1", "set --", *choices, _FIND])) as running:
+        with self.run("\n".join([_FIND, f"cd -- {shlex.quote(self.folder)} || exit 1", *choices])) as running:
             for item in _split(running.stdout):
                 kind, path = item[:1], item[1:]
                 if kind == "m":
@@ -221,7 +234,7 @@ class Machine:
                 elif kind == "l":
                     link = path
                 elif kind == "r":
-                    found.setdefault(path, link)
+                    found.setdefault(path or link, link)
                 elif kind == "f":
                     found[path] = path  # the file itself rather than a link to it
             code, said = running.wait(), running.messages()
@@ -275,6 +288,8 @@ class Running:
             seen += len(line)
         self.process.kill()
         self.process.wait()
+        if self._stopped.is_set():
+            raise RemoteError("Stopped.")
         raise RemoteError(_explained(self.machine.target, self._said()))
 
     def wait(self) -> int | None:
@@ -287,7 +302,7 @@ class Running:
         """What the script complained about, once it has ended."""
         said = self._said()
         if self.machine.mark not in said:
-            return f"the connection to {self.machine.label} was lost"
+            return "Stopped." if self._stopped.is_set() else f"the connection to {self.machine.label} was lost"
         return said[:said.rindex(self.machine.mark)].strip()
 
     def _said(self) -> str:
@@ -359,7 +374,7 @@ class Files:
 
     def _unread(self, reader, paths, reason: str) -> None:
         for path in paths:
-            reader.unread(self._name(path), f"cannot read: {reason}", self.machine.label, failed=True)
+            reader.unread(self._name(path), f"cannot read: {reason}", self.machine.label, failed=True, lost=True)
 
     def _read(self, reader, paths: list[str]):
         """Read them as one stream of tar, which is never unpacked. Returns why the rest is lost, or ''."""
@@ -367,10 +382,15 @@ class Files:
         try:
             with self.machine.run("exec tar -chf - " + " ".join(map(shlex.quote, paths))) as running:
                 try:
-                    with tarfile.open(fileobj=running.stdout, mode="r|", encoding="utf-8") as archive:
+                    with tarfile.open(fileobj=running.stdout, mode="r|", encoding="utf-8",
+                                      tarinfo=_Header) as archive:
                         for member in archive:
                             path = waiting.pop(member.name, None)
-                            if path and member.isreg():  # not a second name of a file that was read already
+                            if path is None or member.islnk():  # a second name of a file that was read already
+                                continue
+                            if not member.isreg():
+                                reader.unread(self._name(path), "not a regular file, skipped", self.machine.label)
+                            else:
                                 yield from reader.read_stream(
                                     io.BufferedReader(_Member(archive.extractfile(member)), 1 << 16),
                                     self._name(path), mtime=member.mtime, machine=self.machine.label)
@@ -385,15 +405,29 @@ class Files:
             lost = str(exc)
         if lost:
             reader.progress()  # raises when it was the user who ended it
+            if reader.stats and reader.stats[-1].failed:
+                reader.stats[-1].lost = True  # the file it was in
             self._unread(reader, waiting.values(), lost)
             return lost
         refused = [line for line in said.splitlines() if "ermission denied" in line]
         for path in waiting.values():
-            denied = any(f"{path}:" in line or f"{path}'" in line for line in refused)
+            names = [f"{name}{end}" for name in (path, _as_tar_says(path)) for end in ":'"]
+            denied = any(name in line for name in names for line in refused)
             reader.unread(self._name(path), "cannot read: " + (
                 "Permission denied" if denied else "tar is missing on that machine" if code == 127 else
                 "it is gone or cannot be opened"), self.machine.label, failed=True, denied=denied)
         return ""
+
+
+class _Header(tarfile.TarInfo):
+    """Python reads long names into memory in one piece, however long they claim to be."""
+
+    @classmethod
+    def frombuf(cls, buf, encoding, errors):
+        header = super().frombuf(buf, encoding, errors)
+        if header.size > MAX_HEADER and header.type not in tarfile.REGULAR_TYPES:
+            raise tarfile.ReadError("a header is too large")
+        return header
 
 
 class _Member(io.RawIOBase):
@@ -440,6 +474,12 @@ def _send(process: subprocess.Popen, script: str) -> None:
             data = data[process.stdin.write(data):]
     except OSError:  # ssh has ended already, and its message says why
         pass
+
+
+def _as_tar_says(path: str) -> str:
+    """The path as tar writes it in its messages, where only plain letters stay as they are."""
+    return "".join(chr(b) if 32 <= b < 127 else "\\n" if b == 10 else f"\\{b:03o}"
+                   for b in path.replace("\\", "\\\\").encode("utf-8", "surrogateescape"))
 
 
 def _batches(paths: list[str]) -> Iterator[list[str]]:

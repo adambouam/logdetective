@@ -155,7 +155,7 @@ def html_report(timeline: Timeline, analysis: Analysis, stats: list[FileStats],
                          for x in s.suspects],
         } for s in a.spikes],
         "files": [{"path": hide(s.path), "lines": s.lines, "entries": s.entries,
-                   "skipped": s.skipped, "remarks": file_remarks(s)} for s in stats],
+                   "skipped": s.skipped, "remarks": hide(file_remarks(s))} for s in stats],
     }
     text = json.dumps(data, ensure_ascii=True, separators=(",", ":"))
     # Inside <script> only these characters could end the element or start a comment.

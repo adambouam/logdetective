@@ -61,7 +61,8 @@ MOVES = {
 
 READING = ["Dusting for fingerprints", "Collecting evidence", "Interviewing the logs", "Canvassing the scene",
            "Checking alibis", "Following the paper trail", "Reading between the lines"]
-RANKING, TRACING, CONNECTING = "Lining up the suspects", "Tailing the request", "Connecting"
+RANKING, TRACING = "Lining up the suspects", "Tailing the request"
+CONNECTING, MOVING = "Connecting", "Changing the folder"  # on another machine
 VERB_SECONDS = 9  # before the next verb: time for two passes of the light
 
 SHINE_SPEED = 8  # letters per second

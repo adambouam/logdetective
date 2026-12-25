@@ -387,20 +387,21 @@ class _Job:
         self._api.CloseHandle(self._handle)
 
 
-def _stop_there(process: subprocess.Popen) -> bool:
+def _stop_there(process: subprocess.Popen, take_output) -> bool:
     """End a command on another machine: our side closes its input, the other side ends it. False
-    when the machine did not confirm that."""
+    when the machine did not confirm that. ssh cannot end before somebody took all its output."""
     try:
         process.stdin.close()
     except OSError:
         pass
-    try:
-        process.wait(4)
+    until = time.monotonic() + 4
+    while process.poll() is None and time.monotonic() < until:
+        take_output()
+    if process.poll() is not None:
         return process.returncode != 255  # this is what ssh says when the connection was lost
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
-        return False
+    process.kill()
+    process.wait()
+    return False
 
 
 def run(command: str, width: int, show, progress, stopped, kept: Kept | None = None,
@@ -439,6 +440,15 @@ def run(command: str, width: int, show, progress, stopped, kept: Kept | None = N
 
     threading.Thread(target=pump, daemon=True).start()
     output, ended, quiet, reported, survivor, unsure = _Output(show, kept), False, 0, 0.0, 0, False
+
+    def take_output(wait: float = 0.05) -> bytes | None:
+        try:
+            data = chunks.get(timeout=wait)
+        except queue.Empty:
+            return None
+        output.feed(arrived.feed(data) if arrived else data)
+        return data
+
     try:
         while not stopped():
             if time.monotonic() - reported > 0.1:
@@ -449,15 +459,13 @@ def run(command: str, width: int, show, progress, stopped, kept: Kept | None = N
                     break
                 time.sleep(0.05)
                 continue
-            try:
-                data = chunks.get(timeout=0.05)
-            except queue.Empty:
+            data = take_output()
+            if data is None:
                 # Something in the background may keep the output open after the command has ended.
                 quiet = quiet + 1 if process.poll() is not None else 0
                 if quiet > 5:
                     break
                 continue
-            output.feed(arrived.feed(data) if arrived else data)
             ended = not data
             time.sleep(0.0005)  # whatever it prints, the window gets a turn
         was_stopped = stopped()
@@ -468,13 +476,12 @@ def run(command: str, width: int, show, progress, stopped, kept: Kept | None = N
         try:
             if was_stopped:
                 if machine:
-                    unsure = not _stop_there(process)
+                    unsure = not _stop_there(process, take_output)
                 else:
                     survivor = 0 if _stop(process) else process.pid
                 time.sleep(0.05)
                 for _ in range(chunks.qsize()):  # last words, such as the statistics of ping
-                    data = chunks.get()
-                    output.feed(arrived.feed(data) if arrived and data else data)
+                    take_output()
                 abandoned.set()
         finally:
             finished.set()

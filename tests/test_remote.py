@@ -1,9 +1,12 @@
 """Working on another machine with /remote. A script stands in for ssh and runs everything here,
 with another home folder, so these tests need no network and no SSH server."""
 
+import io
 import os
 import subprocess
 import sys
+import tarfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -15,7 +18,7 @@ from logdetective.reading.remote import AfterMark, Files, Machine, RemoteError
 from logdetective.window import shell
 from logdetective.window.session import Investigation, Stopped
 from tests.helpers import TempDirTest
-from tests.test_interactive import ENTER, TAB, SessionTest
+from tests.test_interactive import ENTER, ESC, TAB, SessionTest
 
 LOG = "2026-03-10 09:00:00 INFO start\n2026-03-10 09:00:01 ERROR disk full\n"
 FAKE_SSH = r'''#!/bin/sh
@@ -28,6 +31,7 @@ home="FOLDER/${1##*@}"; shift
 [ ! -f "$home/refuse" ] || { cat "$home/refuse" >&2; exit 255; }
 [ -z "$link" ] || echo $$ > "$home/link"
 echo "Welcome to this machine!"
+[ -n "$link" ] || [ ! -f "$home/slow" ] || sleep 0.4
 [ -n "$link" ] || [ ! -f "$home/hang" ] || exec sleep 60
 cd "$home"
 if [ -z "$link" ] && [ -f "$home/cut" ]; then
@@ -111,6 +115,9 @@ class Targets(unittest.TestCase):
             with self.assertRaisesRegex(RemoteError, "no-such-ssh is missing on this computer"):
                 Machine("vm1").connect()
 
+    def test_no_ssh_moves_into_the_background(self):
+        self.assertIn("ControlPersist=no", remote.OPTIONS)  # whatever the user's own settings say
+
     def test_ssh_never_asks_and_gets_no_password(self):
         with mock.patch.object(subprocess, "Popen") as popen:
             Machine("vm1").popen()
@@ -154,6 +161,31 @@ class Reading(Remote, TempDirTest):
         self.assertEqual(len(self.load(vm, "logs/current.log")[0]), 2)
         self.assertEqual(len(self.load(vm, "linked")[0]), 2)
 
+    def test_every_way_to_write_a_path_means_the_same_file(self):
+        home = self.machine("vm1")
+        (home / "logs/sub").mkdir()
+        (home / "linked").symlink_to("logs")
+        vm = self.connect()
+        vm.change_folder("logs/sub")
+        for word in ("../shop.log", "../*.log", "..", f"{home}/logs/sub/../shop.log", "../../linked",
+                     "../../linked/shop.log", "./../shop.log", "~/logs//shop.log"):
+            self.assertEqual(vm.find([word])[0], [(f"{home}/logs/shop.log",) * 2], word)
+            self.assertEqual(len(self.load(vm, word)[0]), 2, word)
+
+    def test_many_files_by_wildcard_are_found_quickly(self):
+        home = self.machine("vm1")
+        for i in range(4000):
+            (home / f"logs/{i}.txt").touch()
+        vm, began = self.connect(), time.monotonic()
+        self.assertEqual(len(vm.find(["logs/*.txt"])[0]), 4000)
+        self.assertLess(time.monotonic() - began, 4)  # twice as many files once took 24 seconds
+
+    def test_a_huge_header_is_not_read_into_memory(self):
+        name = tarfile.TarInfo("x")
+        name.type, name.size = tarfile.GNUTYPE_LONGNAME, 1 << 40
+        with self.assertRaises(tarfile.ReadError):
+            tarfile.open(fileobj=io.BytesIO(name.tobuf(tarfile.GNU_FORMAT)), mode="r|", tarinfo=remote._Header).next()
+
     def test_what_cannot_be_read_is_listed_with_the_reason(self):
         home = self.machine("vm1")
         with open(home / "logs/lastlog", "wb") as huge:
@@ -165,13 +197,15 @@ class Reading(Remote, TempDirTest):
         _, stats = self.load(self.connect(), "logs")
         self.assertEqual({name: s.problem.split(",")[0] for name, s in stats.items() if s.problem}, {
             "lastlog": "binary file", "system.journal": "systemd journal file", "a.log.xz":
-            "this compression is not supported", "data.log": "binary file"})
+            "this compression is not supported", "data.log": "binary file", "pipe": "not a regular file"})
 
     @unittest.skipIf(shell.is_root(), "root may read everything")
     def test_protected_files_and_folders(self):
         home = self.machine("vm1")
         (home / "logs/secret.log").write_text(LOG)
         (home / "logs/secret.log").chmod(0)
+        (home / "logs/ü secret.log").write_text(LOG)
+        (home / "logs/ü secret.log").chmod(0)
         (home / "logs/closed").mkdir(mode=0)
         self.addCleanup((home / "logs/closed").chmod, 0o700)
         case = Investigation()
@@ -179,8 +213,16 @@ class Reading(Remote, TempDirTest):
         self.assertIn("logs/closed (no permission)", messages)
         self.assertIn("may not read some logs on vm1", messages)
         self.assertNotIn("usermod", messages)  # advice for this computer would be wrong
-        self.assertEqual([s.denied for s in case.stats if s.path.endswith("secret.log")], [True])
+        self.assertEqual([s.denied for s in case.stats if s.path.endswith("secret.log")], [True, True])
         self.assertEqual(case.timeline.count, 2)
+        # Another user of the same machine reads what is missing, and nothing twice.
+        for name in ("secret.log", "ü secret.log"):
+            (home / "logs" / name).chmod(0o600)
+        root = Machine("root@vm1")
+        root.connect()
+        self.addCleanup(root.close)
+        self.assertIn("1 already loaded", "\n".join(case.add_remote(root, ["logs"])))
+        self.assertEqual(case.timeline.count, 6)
 
     def test_many_files_with_long_names(self):
         home = self.machine("vm1")
@@ -307,6 +349,12 @@ class Commands(Remote, TempDirTest):
         self.ends(*pids)
         process.stdout.close()
         process.wait(30)
+
+    def test_stopping_endless_output_is_quick_and_certain(self):
+        self.machine("vm1")
+        vm, began = self.connect(), time.monotonic()
+        ended = self.run_it(vm, "yes", lambda: time.monotonic() - began > 1)
+        self.assertEqual((ended.stopped, ended.unsure), (True, False))
 
     def test_what_a_command_left_in_the_background_ends_too(self):
         home = self.machine("vm1")
@@ -436,6 +484,71 @@ class InTheWindow(Remote, SessionTest):
         self.assertIn("mention disk", self.results.replace("mentions", "mention"))  # read again after leaving
         self.assertIn("vm1 could not be read completely", self.results)
         self.assertIn("Not everything was read. vm1", self.results)
+
+    def test_old_menus_never_act_on_the_wrong_machine(self):
+        for name in ("vm1", "vm2"):
+            self.machine(name)
+        self.write("mine.log", LOG)
+        self.play("/remote me@vm1", ENTER, ESC, "/remote me@vm2", ENTER, ESC, "/remote off", ENTER, ESC)
+        self.assertIn("Leave me@vm1", self.screens[3])
+        self.assertIn("Leave me@vm2", self.screens[6])
+        self.assertNotIn("Leave", self.screens[9].split("back on this computer")[-1])
+
+    def test_a_search_never_loads_files(self):
+        self.machine("vm1")
+        self.play("/remote me@vm1 logs/shop.log", ENTER, "cannot open ~/logs", ENTER, "disk * full", ENTER)
+        self.assertEqual(self.shell.case.timeline.count, 2)
+        self.assertEqual(len(self.shell.case.stats), 1)
+        self.assertIn("No pattern or sample contains 'disk * full'", self.results)
+
+    def test_a_search_works_without_a_connection(self):
+        home = self.machine("vm1")
+
+        def lose():
+            (home / "refuse").write_text("no route to host")
+            os.kill(int((home / "link").read_text()), 9)
+            while self.shell.machine.connected:
+                time.sleep(0.01)
+
+        self.play("/remote me@vm1 logs", ENTER, lose, "disk.full", ENTER)
+        self.assertIn("No pattern or sample contains 'disk.full'", self.results)
+
+    def test_changing_the_folder_after_and_with_ctrl_c(self):
+        home = self.machine("vm1")
+        (home / "slow").touch()
+
+        def interrupt():
+            time.sleep(1)
+            self.shell.screen.app.loop.call_soon_threadsafe(self.shell.screen._interrupt)
+
+        def hang():
+            (home / "hang").touch()
+            self.began = time.monotonic()
+
+        keys = threading.Timer(3, lambda: interrupt())
+        self.play("/remote me@vm1", ENTER, lambda: threading.Thread(target=interrupt).start(), "!sleep 30", ENTER,
+                  "!cd logs", ENTER, hang, lambda: keys.start(), "!cd ..", ENTER)
+        self.assertIn(f"Now in {home}/logs", self.results)
+        self.assertLess(time.monotonic() - self.began, 30)
+        self.assertIn("! Stopped.", self.results)
+
+    def test_an_unreachable_machine_is_mentioned_whatever_the_reason(self):
+        home = self.machine("10.0.0.5")
+        refused = "Permission denied (publickey)."
+        self.play("/remote me@10.0.0.5 logs", ENTER, lambda: (home / "refuse").write_text(refused),
+                  "/reload", ENTER, "/files", ENTER)
+        self.assertIn("Not everything was read.", self.results)
+        listing = self.results.split("/files\n")[-1]
+        self.assertIn("did not accept your key", listing)
+        self.assertNotIn("10.0.0.5", listing)
+
+    def test_a_path_is_no_request_id(self):
+        self.machine("vm1")
+        self.write("machines/vm1/logs/b.log", LOG)
+        self.play("/remote me@vm1 logs/shop.log", ENTER, "/trace", ENTER, "logs/b.log", ENTER,
+                  "/trace", ENTER, "a.b", ENTER)
+        self.assertEqual(self.shell.case.timeline.count, 4)
+        self.assertIn("No log entry mentions 'a.b'", self.results)
 
     def test_root_is_asked_once_and_shown(self):
         home = self.machine("vm1")

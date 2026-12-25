@@ -110,22 +110,25 @@ class Investigation:
         hint = hints.access(self.stats, messages, self.arguments())
         return messages + ([hint] if hint else [])
 
-    def add_remote(self, machine: Machine, words: list[str]) -> list[str]:
-        """The same for files, folders and wildcards on another machine. Raises ValueError when all of
-        them mean nothing there."""
+    def add_remote(self, machine: Machine, words: list[str], all_of_them: bool = False) -> list[str]:
+        """The same for files, folders and wildcards on another machine. Raises ValueError when none of
+        them, or not `all_of_them`, mean something there. Then nothing was loaded."""
         files, missing, messages = machine.find(words)
-        if missing and not files:
+        if missing and (all_of_them or not files):
             raise ValueError(f"Nothing found on {machine.target} at: {', '.join(missing)}")
         messages += [f"nothing found at: {machine.label}:{path}" for path in missing]
-        new = [path for path, real in files if (machine.target, real) not in self._remote]
+        new = [path for path, real in files if (machine.label, real) not in self._remote]
         if len(new) < len(files):
             messages.append(f"{len(files) - len(new)} already loaded. /reload reads them again.")
         if new:
-            self._remote |= {(machine.target, real) for _, real in files}
             source = Files(machine, new).read
             self.sources.append(source)
             before = len(self.stats)
             messages += self._load([], [source])
+            # What could not be read at all may be tried again, perhaps as another user.
+            unread = {s.path for s in self.stats[before:] if s.failed and not s.lines}
+            self._remote |= {(machine.label, real) for path, real in files
+                             if f"{machine.label}:{path}" not in unread}
             hint = hints.access_there(self.stats[before:])
             messages += [hint] if hint else []
         return messages
@@ -187,7 +190,7 @@ class Investigation:
             if reader.stats:
                 reader.stats[-1].problem = "stopped before the end"
         else:
-            lost = {s.machine: s.problem for s in reader.stats if s.machine and s.failed and "connect" in s.problem}
+            lost = {s.machine: s.problem for s in reader.stats if s.lost}
             messages += [f"Not everything was read. {name}: {why}. /reload tries again." for name, why in lost.items()]
         finally:  # whatever happened, the numbers must match what is in the timeline
             self.stats += reader.stats
@@ -409,7 +412,7 @@ class Investigation:
     def files_view(self) -> list[Line]:
         out: list[Line] = []
         for s in self.stats[:50]:
-            remarks = file_remarks(s)
+            remarks = self._hide(file_remarks(s))
             out.append([("class:strong", clean(self._hide(s.path))),
                         ("", f"  {s.lines:,} lines, {s.entries:,} entries, {s.skipped:,} skipped"),
                         ("class:warn", f"  {clean(remarks)}" if remarks else "")])

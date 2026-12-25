@@ -57,6 +57,8 @@ The model is Claude Code: full window, input box always at the bottom, buttons t
 - **The installation on servers stays,** for logs too large for the network and for `sudo`.
 - **Keys only.** The window has no way to ask for a password safely. That would be a larger piece of work.
 - **After a lost connection nothing runs on this computer instead.** The next command connects again.
+- **Text is only taken for paths there when all of its words are.** Otherwise a search such as `disk * full` would
+  load files. `/scan` takes whatever exists.
 - **Tab does not complete names of files there**, because each press would ask the network.
 
 ### Shell commands
