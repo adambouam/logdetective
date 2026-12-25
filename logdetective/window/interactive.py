@@ -113,8 +113,10 @@ class Shell:
         worker = threading.Thread(target=self._work, args=(list(paths), list(sources), title), daemon=True)
         # With Python's normal 5 ms, a scan that reads files can keep the window waiting for
         # seconds: every read restarts the time after which it must let the other thread run.
+        # Not less than 1 ms: Windows rounds that down to 0, and on one processor core the threads
+        # then do nothing but interrupt each other.
         interval = sys.getswitchinterval()
-        sys.setswitchinterval(0.0005)
+        sys.setswitchinterval(0.001)
         signals = self._watch_signals()
         try:
             self.screen.app.run(pre_run=worker.start)

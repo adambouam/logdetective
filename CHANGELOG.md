@@ -4,7 +4,8 @@ What users notice, newest first. Work that is not released yet stands under "Nex
 
 ## Next
 
-- Nothing for users. The project is organised for development by Claude agents: the code is split into
+- On Windows computers with one or very busy processor cores, reading logs in the window could take minutes.
+- The project is organised for development by Claude agents: the code is split into
   `reading`, `finding`, `output` and `window`, with rules, agents, skills and tests on GitHub.
 
 ## 1.5.3 (2026-12-25)

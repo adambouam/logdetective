@@ -22,7 +22,7 @@ jobs:
         include:  # the oldest and the newest Python; more would mostly cost minutes
           - { os: ubuntu-latest, python: "3.11", jobs: 4 }
           - { os: ubuntu-latest, python: "3.14", jobs: 4 }
-          - { os: windows-latest, python: "3.11", jobs: 2 }  # slow, and more at once makes it worse
+          - { os: windows-latest, python: "3.11", jobs: 4 }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

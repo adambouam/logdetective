@@ -35,7 +35,7 @@ UP, DOWN, RIGHT, LEFT = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"
 ENTER, TAB, CTRL_C, CTRL_D, BACKSPACE = "\r", "\t", "\x03", "\x04", "\x7f"
 ESC, PAGE_UP, PAGE_DOWN, HOME, END = "\x1b", "\x1b[5~", "\x1b[6~", "\x1b[H", "\x1b[F"
 
-PATIENCE = 120  # seconds until something counts as hanging; Windows at GitHub is very slow
+PATIENCE = 120  # seconds until something counts as hanging, also on a slow and busy computer
 
 
 def paste(text):
@@ -589,14 +589,16 @@ class FullWindow(SessionTest):
         logs, before = self.demo_logs(), Investigation.add
         def slow(case, paths, sources):
             started.set()
-            go_on.wait(10)
+            go_on.wait(PATIENCE)
             return before(case, paths, sources)
         seen = []
         def during():  # runs while the scan is held up
-            started.wait(10)
+            started.wait(PATIENCE)
             self.shell.screen.in_window_thread(self.shell.screen._enter)
             self.shell.screen.in_window_thread(lambda: self.shell.screen.buffer.insert_text("/files"))
-            time.sleep(0.2)
+            typed = threading.Event()
+            self.shell.screen.in_window_thread(typed.set)
+            typed.wait(PATIENCE)
             seen.append((self.shell.screen.scanning, self.shell.screen.buffer.text, self.shell.screen.events.qsize()))
             go_on.set()
         with mock.patch.object(Investigation, "add", slow):
@@ -606,6 +608,13 @@ class FullWindow(SessionTest):
             helper.join()
         self.assertEqual(seen, [(True, "/files", 0)])
         self.assertIn("invalid JSON", text)
+
+    def test_threads_do_not_only_interrupt_each_other(self):
+        """Windows rounds less than a millisecond down to nothing. On one processor core a scan then never ended."""
+        seen, before = [], sys.getswitchinterval()
+        self.play(lambda: seen.append(sys.getswitchinterval()))
+        self.assertGreaterEqual(seen[0], 0.001)
+        self.assertEqual(sys.getswitchinterval(), before)
 
     def test_the_window_answers_at_once_during_a_scan(self):
         line = "2026-03-10 09:00:00 INFO request {} from 10.0.0.7 took {}ms\n"

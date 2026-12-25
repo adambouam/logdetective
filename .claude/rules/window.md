@@ -9,6 +9,7 @@ Read "The window" in `docs/decisions.md` first. The owner has decided most of wh
 
 - Two threads: the main one draws, the worker runs commands. See `docs/architecture.md`. The worker never touches
   prompt_toolkit objects directly, and the main thread never waits for the worker.
+- `sys.setswitchinterval` stays at 1 ms or more. Windows rounds less down to 0, and the threads block each other.
 - Drawing must stay fast with 20,000 lines of history. `wrap()` runs again for all of them on every resize.
 - The input box stays on its row in every state and window size, down to 30x10.
 - Everything must also work without color, without Unicode (`ASCII` in `screen.py`), and without a mouse.

@@ -63,6 +63,8 @@ The model is Claude Code: full window, input box always at the bottom, buttons t
 - **Try the real window.** Two serious bugs in "Add as logs" passed all unit tests and were obvious on screen.
 - **Have another agent review larger changes.** The first review of the shell commands found 19 problems.
 - **Test the oldest Python (3.11) and Windows.** Both found hangs that the newest Python on Linux did not.
+- **A test that is only slow somewhere may show a real bug.** GitHub's slow Windows tests led to one: threads that
+  interrupted each other without end on a busy processor. First find out why, then give a test more time.
 - **Compare all generated logs before and after** a change to the reader. They must be read the same.
 
 ## Known limits
