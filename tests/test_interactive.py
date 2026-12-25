@@ -496,13 +496,21 @@ class FullWindow(SessionTest):
         self.assertTrue(start.startswith("\u276f /help"), start)
         def divider(screen):
             return next(row for row in screen.split("\n") if row.startswith("\u2500\u2500"))
-        self.assertRegex(divider(start), r"\u2193 \d+ more")
+        self.assertRegex(divider(start), r"^\u2500\u2500 \u2193 \d+ more lines \u2500+$")
         self.assertIn("use /copy", end)
-        self.assertNotIn("more", divider(end))
+        self.assertRegex(divider(end), "^\u2500+$")  # older text needs no hint
         self.assertNotEqual(up, end)
         self.assertIn("logdetective", home.split("\n")[0])
         self.assertEqual(down.split("\n")[0], home.split("\n")[3])
         self.assertEqual(back, home)
+
+    def test_clicking_the_line_goes_to_the_end(self):
+        logs = self.demo_logs()
+        self.play("/help", ENTER, paths=logs, rows=20)
+        y = next(i for i, row in enumerate(self.screens[-1].split("\n"), 1) if "more lines" in row)
+        self.play("/help", ENTER, f"\x1b[<0;8;{y}M\x1b[<0;8;{y}m", paths=logs, rows=20)
+        self.assertIn("use /copy", self.screens[-1])
+        self.assertNotIn("more line", self.screens[-1])
 
     def test_clicking_a_choice(self):
         logs = self.demo_logs()

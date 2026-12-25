@@ -47,8 +47,9 @@ What probably caused spike 1?
 - **Commands** start with `/`, and a unique beginning is enough: `/tr req-8f3a21bc`. `/help` lists
   them all. Useful ones: `/service payments`, `/level warn`, `/time 10:10-10:20`, `/reset`.
 - **More files** join the same timeline. `/new` starts over.
-- **Scrolling:** the mouse wheel, PgUp and PgDn, or Home and End. The input box stays where it is,
-  also during a scan.
+- **Scrolling:** the mouse wheel, PgUp and PgDn, or Home and End. When more text follows below, the line
+  above the choices says so; click it to jump to the end. The input box stays where it is, also during
+  a scan.
 - **Copying:** `/copy` copies the last result. To select text yourself, hold Shift while dragging (in
   most terminals), or type `/mouse` to turn the mouse off.
 

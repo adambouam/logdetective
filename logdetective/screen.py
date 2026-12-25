@@ -369,12 +369,19 @@ class Screen:
         return None
 
     def _divider(self) -> list:
-        above, below = self._top, max(0, len(self._rows) - self._top - self._height)
-        parts = ([f"\u2191 {above:,} above"] if above else []) + ([f"\u2193 {below:,} more"] if below else [])
-        text = "\u2500\u2500 " + "  ".join([*parts, "PgUp/PgDn"]) + " " if parts else ""
-        text = text[:self.width]
-        return self.fit([("class:warn" if below else "class:dim", text),
-                         ("class:border", "\u2500" * (self.width - len(text)))])
+        """A plain line. It only says when more follows below: long results open at their first
+        line, so that is easy to miss. A click on it goes to the end."""
+        below = max(0, len(self._rows) - self._top - self._height)
+        text = f"\u2500\u2500 \u2193 {below:,} more line{'s' * (below > 1)} "[:self.width] if below else ""
+
+        def to_the_end(event):
+            if event.event_type == MouseEventType.MOUSE_UP:
+                self.scroll(len(self._rows))
+                return None
+            return self.wheel(event)
+
+        return self.fit([("class:warn", text, to_the_end),
+                         ("class:border", "\u2500" * (self.width - len(text)), self.wheel)])
 
     def _status_line(self) -> list:
         if self.leaving:
