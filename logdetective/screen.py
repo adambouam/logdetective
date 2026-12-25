@@ -43,6 +43,8 @@ STYLE = Style.from_dict({
     "strong": "bold", "dim": "ansibrightblack", "good": "ansigreen", "warn": "ansiyellow",
     "bad": "ansired", "code": "ansicyan", "quote": "ansibrightblack", "accent": "ansicyan bold",
     "border": "ansibrightblack", "selected": "bold", "button": "", "button.selected": "reverse bold",
+    # Both colors are set, so the band is readable whatever the terminal's own background is.
+    "command": "bg:#303030 #ffffff bold", "command.mark": "#5fd7d7",
     "bark": "#005fd7", "cut": "#0087d7", "leaf": "#00af00", "lens": "#5fafff", "face": "bold",
     # The light is the terminal's own text color, so it shows on dark and light backgrounds.
     "shine": "#005fd7", "shine.near": "#5fafff", "shine.peak": "noinherit bold",
@@ -58,12 +60,17 @@ MAX_LINES = 20_000  # result lines kept for scrolling back
 WHEEL_ROWS = 3
 
 
+def _is_command(row: Line) -> bool:
+    return bool(row) and row[0][0].startswith("class:command")
+
+
 def wrap(line: Line, width: int) -> list[Line]:
     """Break a long line between words. A quoted log line keeps its bar on every row."""
     width = max(8, width)
     if sum(get_cwidth(text) for _, text in line) <= width:
         return [line]
-    lead = line[0] if line[0][0] == "class:quote" else ("", "  ")
+    lead = (line[0] if line[0][0] == "class:quote" else
+            ("class:command", "  ") if _is_command(line) else ("", "  "))
     indent = get_cwidth(lead[1])
     rows: list[Line] = [[]]
     used = 0
@@ -199,8 +206,16 @@ class OutputPane(UIControl):
 
     def create_content(self, width: int, height: int) -> UIContent:
         since = self.screen.since_opening()
-        rows = [self.screen.fit(fun.face(row, self.screen.move, since)) for row in self.screen.visible_rows(width, height)]
+        rows = [self.screen.fit(self._band(row, width) if _is_command(row) else fun.face(row, self.screen.move, since))
+                for row in self.screen.visible_rows(width, height)]
         return UIContent(lambda i: rows[i], line_count=len(rows), show_cursor=False)
+
+    def _band(self, row: Line, width: int) -> Line:
+        """What the user asked for stands on a band, so it is easy to see where a result begins."""
+        space = width - sum(get_cwidth(text) for _, text in row)
+        if self.screen.app.color_depth in (ColorDepth.DEPTH_1_BIT, ColorDepth.DEPTH_4_BIT):  # no grey there
+            return [*row, ("class:border", " " + "\u2500" * (space - 1))] if space > 1 else row
+        return [*row, ("class:command", " " * space)]
 
     def mouse_handler(self, event):
         return self.screen.wheel(event)

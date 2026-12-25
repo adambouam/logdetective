@@ -269,7 +269,7 @@ class Shell:
     def echo(self, text: str) -> None:
         self.print([[]])
         self.screen.begin_result()
-        self.print([[("class:accent", "\u276f "), ("class:strong", clean(text, 500))]])
+        self.print([[("class:command.mark", "\u276f "), ("class:command", clean(text, 500))]])
 
     def banner(self) -> None:
         columns = self.output.get_size().columns

@@ -504,6 +504,22 @@ class FullWindow(SessionTest):
         self.assertEqual(down.split("\n")[0], home.split("\n")[3])
         self.assertEqual(back, home)
 
+    def test_a_command_stands_out_with_and_without_color(self):
+        long = "payment failed because nothing is available"
+        def rows():
+            screen = self.screens[-1].split("\n")
+            at = next(i for i, row in enumerate(screen) if row.startswith("\u276f payment"))
+            return screen[at:at + 2]
+        self.play(long, ENTER, paths=self.demo_logs(), columns=40)
+        self.assertEqual(rows(), ["\u276f payment failed because nothing is", "  available"])
+        line = self.shell.screen.app.layout.find_all_windows().__next__().content.create_content(40, 30)
+        bands = [line.get_line(i) for i in range(line.line_count) if line.get_line(i)[:1]
+                 and line.get_line(i)[0][0].startswith("class:command")]
+        self.assertTrue(bands)
+        self.assertEqual({sum(len(text) for _, text in band) for band in bands}, {40})  # the whole width
+        self.play(long, ENTER, paths=self.demo_logs(), columns=40, colors=ColorDepth.DEPTH_1_BIT)
+        self.assertRegex(rows()[1], r"^  available \u2500+$")
+
     def test_clicking_the_line_goes_to_the_end(self):
         logs = self.demo_logs()
         self.play("/help", ENTER, paths=logs, rows=20)
