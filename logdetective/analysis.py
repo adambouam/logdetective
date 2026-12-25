@@ -245,8 +245,10 @@ def _describe(timeline, a: Analysis, errors, words, start, end, scale: _Scale, l
     ramp = start - min(scale.width, RAMP)
     onset, exact = _exact(errors, _onset(errors, ramp, end, scale.baseline / scale.width), step,
                           [t for t, _ in new_errors])
+    peak = max(scale.errors[b] for b in range(start, end, scale.width))
+    end = _settled(errors, onset, end, scale, step)
     spike = Spike(start, end, scale.width, onset, 0 if exact else step, _sum(errors, start, end),
-                  max(scale.errors[b] for b in range(start, end, scale.width)), scale.baseline)
+                  peak, scale.baseline)
 
     per_service: dict[str, Counter] = {}
     counted = []
@@ -292,6 +294,21 @@ def _onset(buckets: Counter, start: int, end: int, usual: float) -> int:
             best, onset = total, begin
         before = b
     return onset
+
+
+def _settled(errors: Counter, onset: float, end: int, scale: _Scale, step: int) -> int:
+    """Where the errors are back to normal. `end` is the edge of a search step, which may be hours
+    long, so the last steps are looked at again in the finest counts there are."""
+    usual = scale.baseline / scale.width
+    average = _sum(errors, int(onset // step * step), end) / max(step, end - onset)
+    allowed = usual + 0.05 * max(0.0, average - usual)  # as in _onset
+    begin = int(max(onset, end - 2 * scale.width) // step * step)
+    best, settled, total = 0.0, begin + step, 0.0
+    for b in range(begin, end, step):
+        total += errors[b] - allowed * step
+        if total > best:
+            best, settled = total, b + step
+    return min(settled, end)
 
 
 def _exact(buckets: Counter, bucket: int, step: int, new_errors: list[float]) -> tuple[float, bool]:

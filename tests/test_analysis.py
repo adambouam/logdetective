@@ -153,10 +153,25 @@ class LongLogs(unittest.TestCase):
         self.assertEqual(len(analysis.spikes), 1)
         spike = analysis.spikes[0]
         self.assertAlmostEqual(spike.onset, self.onset, delta=tolerance)
-        self.assertAlmostEqual(spike.end, self.onset + 1200, delta=900)
+        self.assertAlmostEqual(spike.end, self.onset + 1200, delta=max(60, tolerance))
         top = spike.suspects[0]
         self.assertEqual(top.template, "configuration reloaded")
         self.assertNotIn("after", top.reasons[0])
+
+    def test_a_second_wave_belongs_to_the_spike(self):
+        timeline = Timeline()
+        def add(ts, level, message):
+            timeline.add(Entry(ts, level, "db", message, message, "x.log", 1))
+        for i in range(1440):
+            add(T0 + i * 60, "INFO", "handled request")
+        waves = [(43207, 600), (43207 + 1200, 90)]  # the second one is much smaller, after a pause
+        for begin, count in waves:
+            for i in range(count):
+                add(T0 + begin + i, "ERROR", "lock timeout")
+        spike, = analyse(timeline).spikes
+        self.assertAlmostEqual(spike.onset, T0 + 43207, delta=10)
+        self.assertAlmostEqual(spike.end, T0 + 43207 + 1290, delta=10)
+        self.assertEqual(spike.errors, 690)
 
     def test_short_outage_in_long_logs(self):
         for days in (1, 3, 11, 30):
