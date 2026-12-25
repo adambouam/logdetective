@@ -1,3 +1,3 @@
 """logdetective: scan log files and find what caused an outage."""
 
-__version__ = "1.5.3"
+__version__ = "1.5.4"

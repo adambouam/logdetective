@@ -2,7 +2,7 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
-## Next
+## 1.5.4 (2026-12-25)
 
 - On Windows computers with one or very busy processor cores, reading logs in the window could take minutes.
 - The project is organised for development by Claude agents: the code is split into
