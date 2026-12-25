@@ -9,3 +9,7 @@ logdetective-report.html
 logdetective-case.md
 /application.log
 /test-logs/
+/tests/*.log
+.claude/settings.local.json
+.claude/worktrees/
+CLAUDE.local.md

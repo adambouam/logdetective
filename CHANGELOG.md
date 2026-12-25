@@ -1,0 +1,42 @@
+# Changes
+
+What users notice, newest first. Work that is not released yet stands under "Next".
+
+## Next
+
+- Nothing for users. The project is organised for development by Claude agents: the code is split into
+  `reading`, `finding`, `output` and `window`, with rules, agents, skills and tests on GitHub.
+
+## 1.5.3 (2026-12-25)
+
+- A spike's end is exact. In logs of a whole day it could be shown up to 10 minutes too late.
+
+## 1.5.2 (2026-12-25)
+
+- One empty row instead of a line between results and choices, and one color for the chosen row.
+
+## 1.5.1 (2026-12-25)
+
+- Nothing is marked in the menu while you type, since Enter is about the text then.
+- Some space around the choices.
+
+## 1.5.0 (2026-12-25)
+
+- Run shell commands with `!`, and change the folder with `!cd`.
+- "Add as logs" puts the output of a command on the timeline, also that of `grep`.
+- Passwords in command arguments such as `-u name:password` are masked.
+
+## 1.4.1 (2026-12-25)
+
+- Commands stand on a grey band, and the list of suspects folds after `/files` and `/help`.
+- Click the "more lines" line to jump to the end.
+
+## 1.4.0 (2026-12-24)
+
+- The Log greets you, and words shine during a scan. `/fun` turns both off.
+- Many more log formats: about 40, also damaged and hardly structured ones.
+
+## 1.3.0 (2026-12-24)
+
+- First version on GitHub: timeline, spikes, suspects, tracing, HTML report, case file, demo, interactive
+  mode, the systemd journal, and installers for Linux, Windows and servers over SSH.

@@ -1,0 +1,82 @@
+# Decisions, and why
+
+What the owner decided or what experience taught, so that nobody has to find it out twice. Add to this
+file when something is decided; change an entry only when the owner changes their mind.
+
+## What it is
+
+- **Algorithms only.** No AI and no network calls, so that logs never leave the computer. The window says so,
+  because the input box looks like a chat with an AI.
+- **Linux and Windows, no macOS.** The owner's decision.
+- **It must install itself** with one command or a double click, also on servers without internet, Python or root.
+- **It must be useful on VMs over SSH:** no desktop needed, reports can be fetched, the journal can be read.
+
+## Reading
+
+- **Lines are never dropped silently.** Skipped lines are counted and listed by reason.
+- **grep's prefixes are only understood in the output of a `!grep` command.** Reading them in every log made
+  ordinary text such as `user.id:1234567890` an entry of the year 2009, and lost the errors after it.
+- **Times without a zone are UTC**, and the summary says how many lines that concerned.
+
+## Finding
+
+- **Suspects are always new messages or new wordings.** Messages that were there all along are not the cause.
+- **A score is a reason to look, not a probability.** The texts must not claim more.
+- **Coarse slots are only for finding a spike.** Showing their edges made a spike of 11 minutes look like 17.
+
+## The window
+
+The model is Claude Code: full window, input box always at the bottom, buttons to choose from.
+
+- **The box never moves.** Suggestions take the place of the menu.
+- **What is typed always wins on Enter.** While there is text in the box nothing is marked in the menu, the
+  choices are dim, and the bottom line names the keys that work now.
+- **Results open at their first line**, so a line says how many more follow below. Nothing is said about older
+  text above, and keys such as PgUp are only named in `/help`.
+- **One empty row, not a line,** separates results and choices. Three rows were too much, none too cramped.
+- **`/files` and `/help` fold the list of suspects**, because the list hid the text. Small commands such as
+  `/copy` leave it alone.
+- **Each command stands on a grey band.** Without color, a thin line does the job.
+- **The chosen row has one color.** Inverting each word's own color made a patchwork.
+
+### The Log, the mascot
+
+- A log with a leaf and a magnifying glass, in dark blue. Turned down: brown, purple, and a hat, which made it
+  look like a sorcerer.
+- It greets once, with a random move, when the window opens. Then it keeps still: moving during a search looked
+  scary. During a scan only a word shines, slowly.
+- `/fun` turns it all off and is remembered. Nothing moves without color.
+
+### Shell commands
+
+- **A `!` must be typed.** A pasted one is refused, although Claude Code allows it, because people paste text
+  from logs here all the time. Completed file names are quoted for the same reason.
+- **A completed earlier command needs a second Enter**, so the whole of it is seen before it runs.
+- **As root it asks once**, and a question belongs to one command only.
+- **No keyboard for commands.** Full-screen programs and password prompts need a normal terminal.
+- **No commands in the background.** They would need a list, a way to stop them, and rules for leaving.
+  Whatever a command leaves running ends with logdetective.
+- **"Add as logs"** only appears when the output looks like a log, and adds all of it, not only what is shown.
+
+## Working on it
+
+- **Try the real window.** Two serious bugs in "Add as logs" passed all unit tests and were obvious on screen.
+- **Have another agent review larger changes.** The first review of the shell commands found 19 problems.
+- **Test the oldest Python (3.11) and Windows.** Both found hangs that the newest Python on Linux did not.
+- **Compare all generated logs before and after** a change to the reader. They must be read the same.
+
+## Known limits
+
+- `KNOWN_LIMITS` in `tests/check_logs.py` lists formats that are not always analysed correctly.
+- With a rare random seed, a small false spike can appear.
+- Never tried for real: `!sudo ...`, and "Add as logs" with Docker and SSH.
+
+## Ideas, not decided
+
+Ask the owner before building one of these.
+
+- "Showing 3 of 1,768" above samples, and a button that pages through every occurrence.
+- Compare two periods, or a good day with a bad one.
+- Watch a log live and report a spike as it happens.
+- Load logs from several servers at once over SSH.
+- Remember earlier cases and point out a cause that was seen before.

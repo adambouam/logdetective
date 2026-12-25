@@ -185,7 +185,7 @@ A high score is a lead to check, not proof.
 ## Develop
 
 ```sh
-python3 -m unittest        # the full test suite, nothing to install
+python3 scripts/test.py        # the full test suite in parallel, nothing to install
 ```
 
 The tests also write one known outage in about 40 log formats, in damaged files, and in text that is
@@ -198,18 +198,19 @@ python3 -m tests.generate_logs --suite test-logs       # keep the logs, to look 
 python3 -m tests.generate_logs --size-mb 500           # one big log, to measure speed
 ```
 
-| File | Job |
+| Where | What |
 |---|---|
-| `reader.py`, `timestamps.py` | files to entries |
-| `grouping.py`, `redact.py` | masking and patterns |
-| `timeline.py` | counts per pattern and time slot |
-| `analysis.py`, `trace.py` | spikes, suspects, request tracing |
-| `journal.py`, `hints.py` | the systemd journal; advice for protected logs and remote machines |
-| `report.py`, `template.html` | terminal, HTML and Markdown output |
-| `session.py`, `interactive.py`, `screen.py` | interactive mode: its logic, its commands, and its window |
-| `shell.py` | shell commands started with `!` |
-| `grep.py` | log lines behind the file names and numbers that grep adds |
-| `demo.py` | sample logs with a known cause |
+| `logdetective/reading/` | files, pipes and commands to entries |
+| `logdetective/finding/` | entries to patterns, spikes and suspects |
+| `logdetective/output/` | terminal, HTML and Markdown output |
+| `logdetective/window/` | the interactive mode |
+| `docs/architecture.md` | how it all fits together |
+| `docs/decisions.md` | what was decided, and why |
+| `CHANGELOG.md` | what changed in each version |
+
+The project is developed and maintained by [Claude Code](https://code.claude.com) agents. `CLAUDE.md` is their guide,
+and `.claude/` holds their rules, agents and skills. Open Claude Code in this folder and say what you want, or start one
+yourself, for example `/test`, `/review-branch` or `/maintain`. Nothing is merged, pushed or installed unless you ask.
 
 The interactive mode uses [prompt_toolkit](https://github.com/prompt-toolkit/python-prompt-toolkit)
 (BSD license) and [wcwidth](https://github.com/jquast/wcwidth) (MIT license). Both are pure Python

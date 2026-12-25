@@ -1,0 +1,65 @@
+# How logdetective works
+
+```
+files, pipes, journal, !commands
+   │  reading/    one entry at a time: time, level, service, message, stack trace
+   ▼
+ Entry
+   │  finding/    grouping: message → pattern;  timeline: counts per pattern and time slot
+   ▼
+ Timeline ──► analysis: spikes, then suspects with a score
+   │
+   ├─ output/     terminal summary, HTML report, Markdown case file
+   └─ window/     the interactive mode, which asks the same questions again and again
+```
+
+Everything streams. After an entry is counted it is gone; only counts, first and last times, and a few
+sample lines per pattern stay. That is why tracing a request reads the files again.
+
+## The parts
+
+| File | Job |
+|---|---|
+| `redact.py` | masks secrets, e-mail and IP addresses; `cut()` shortens text without leaving half a secret |
+| `reading/timestamps.py` | `TimeParser`, one per file, remembers which format worked last |
+| `reading/reader.py` | `LogReader`: opens files, joins stack traces, understands all formats, counts bad lines |
+| `reading/journal.py` | the systemd journal |
+| `reading/grep.py` | takes off the file names and line numbers that `grep` adds |
+| `finding/grouping.py` | masking and grouping, after the Drain algorithm |
+| `finding/timeline.py` | counts per pattern in slots that widen as the logs get longer |
+| `finding/analysis.py` | finds spikes, their exact start and end, and ranks suspects |
+| `finding/trace.py` | all entries that mention one ID |
+| `output/report.py`, `output/template.html` | all three kinds of output |
+| `output/hints.py` | advice for protected logs and remote machines |
+| `window/session.py` | `Investigation`: what is loaded, filters, texts to show. Knows nothing about the screen |
+| `window/interactive.py` | `Shell`: commands and menus; decides what typed text means |
+| `window/screen.py` | `Screen`: drawing, keys, scrolling |
+| `window/shell.py` | runs `!` commands and keeps their output |
+| `window/fun.py` | the mascot and the shining words |
+| `cli.py`, `demo.py` | options and exit codes; sample logs with a known cause |
+
+## How a spike is found
+
+1. Errors are counted in slots. The slots grow with the time covered (`WIDTHS` in `timeline.py`), so a
+   month of logs needs as little memory as a day.
+2. A slot stands out when it has clearly more errors than the median **and** a larger share of errors.
+   Long logs are also searched in slots of 5 and 10 minutes, so that a short outage still shows.
+3. Start and end are then looked for again in the finest counts there are (`_onset`, `_settled`).
+4. Every pattern, or new wording of one, first seen shortly before the start gets points for the reasons
+   listed in the README.
+
+## The window and its two threads
+
+- The **main thread** draws and handles keys (prompt_toolkit).
+- A **worker thread** (`Shell._work`) runs one command after the other, taken from `Screen.events`.
+- `Screen.busy` is True while a command runs, so decisions wait. `Screen.stop` is the user's Ctrl+C;
+  `Screen.closing` is set once, when the window ends, and never goes back.
+- The worker prints with `Screen.append` and may touch the window only through `in_window_thread`.
+- A `!` command runs in a process group of its own (a job object on Windows), without keyboard or terminal.
+  `shell.stop_all()` ends whatever is left when logdetective ends.
+
+## Installing
+
+`scripts/build_pyz.py` packs the program and the wheels in `vendor/` into one file. `install.sh` and
+`install.ps1` put it into the user's data folder with a small launcher, and check it with the demo.
+`install.sh --to HOST` does the same over SSH, for machines without internet or root.
