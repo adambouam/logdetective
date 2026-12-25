@@ -65,10 +65,14 @@ def _is_command(row: Line) -> bool:
     return bool(row) and row[0][0].startswith("class:command")
 
 
+def _cells(text: str) -> int:
+    return len(text) if text.isascii() else get_cwidth(text)
+
+
 def wrap(line: Line, width: int) -> list[Line]:
     """Break a long line between words. A quoted log line keeps its bar on every row."""
     width = max(8, width)
-    if sum(get_cwidth(text) for _, text in line) <= width:
+    if sum(_cells(text) for _, text in line) <= width:
         return [line]
     lead = (line[0] if line[0][0] == "class:quote" else
             ("class:command", "  ") if _is_command(line) else ("", "  "))
@@ -83,25 +87,26 @@ def wrap(line: Line, width: int) -> list[Line]:
 
     for style, text in line:
         for word in re.findall(r"\s+|\S+", text):
-            size = get_cwidth(word)
+            size = _cells(word)
             if used + size > width and word.isspace():
                 continue
             if used + size > width and used > indent and size <= width - indent:
                 new_row()
-            while used + get_cwidth(word) > width:  # longer than a whole row
-                fits = 0
-                space = width - used
-                for char in word:
-                    space -= get_cwidth(char)
+            start = 0
+            while used + size > width:  # longer than a whole row
+                end, space = start, width - used
+                while end < len(word):
+                    space -= get_cwidth(word[end])
                     if space < 0:
                         break
-                    fits += 1
-                if fits:
-                    rows[-1].append((style, word[:fits]))
-                    word = word[fits:]
+                    end += 1
+                if end > start:
+                    rows[-1].append((style, word[start:end]))
+                    size -= _cells(word[start:end])
+                    start = end
                 new_row()
-            rows[-1].append((style, word))
-            used += get_cwidth(word)
+            rows[-1].append((style, word[start:]))
+            used += size
     return rows
 
 
@@ -231,6 +236,8 @@ class Screen:
         self.busy = True  # a command runs; decisions have to wait
         self.scanning = False
         self.stop = False  # the user wants the scan to end
+        self.closing = False  # and never True again after False, unlike stop
+        self._mark_typed = False  # the ! at the start came from the keyboard
         self.leaving = False
         self.root = is_root()  # worth knowing before running a shell command
         self.status = ""
@@ -251,7 +258,7 @@ class Screen:
 
         self.buffer = Buffer(completer=completer, history=history, multiline=False,
                              complete_while_typing=Condition(lambda: self.buffer.text.startswith("/")))
-        self.buffer.on_text_changed += lambda _: setattr(self, "leaving", False)
+        self.buffer.on_text_changed += lambda _: self._text_changed()
         self.app = self._application(input)
 
     # ------------------------------------------------------------ called by the shell's thread
@@ -387,7 +394,14 @@ class Screen:
 
     @property
     def in_shell_mode(self) -> bool:
-        return self.buffer.text.startswith("!")
+        return self.buffer.text.lstrip().startswith("!")
+
+    def _text_changed(self) -> None:
+        self.leaving = False
+        if not self.in_shell_mode:
+            self._mark_typed = False
+        elif self.buffer.text.strip() in self.shell.typed_commands:  # from the history
+            self._mark_typed = True
 
     def _box_style(self) -> str:
         """The input box changes its color when Enter would run a shell command, to red for root."""
@@ -500,7 +514,7 @@ class Screen:
                 return
         text = buffer.text.strip()
         if text:
-            if self._decide("text", text):
+            if self._decide("text" if self._mark_typed or not self.in_shell_mode else "untyped", text):
                 # A paste marker means nothing once its text is loaded.
                 buffer.reset(append_to_history=not PASTE.search(text))
         elif menu.current and not self.scanning:
@@ -567,6 +581,12 @@ class Screen:
             before = buffer.document.text_before_cursor
             marker = next((m for m in PASTE.finditer(before) if m.end() == len(before)), None)
             buffer.delete_before_cursor(len(marker[0]) if marker else 1)
+
+        @keys.add("!")
+        def _(event):
+            at_start = not buffer.document.text_before_cursor.strip()
+            buffer.insert_text("!")
+            self._mark_typed = self._mark_typed or at_start
 
         @keys.add(Keys.BracketedPaste)
         def _(event):

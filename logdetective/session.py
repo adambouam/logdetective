@@ -106,14 +106,12 @@ class Investigation:
         hint = hints.access(self.stats, messages, self.arguments())
         return messages + ([hint] if hint else [])
 
-    def pin_paths(self, folder: str) -> None:
+    def pin_paths(self, folder: Path) -> None:
         """The current folder is about to change: paths relative to `folder` become full ones."""
-        def full(path) -> str:
-            return os.path.normpath(os.path.join(folder, os.path.expanduser(path)))
-
-        moved = {str(f): full(f) for f in self.files if not f.is_absolute()}
-        self.files = [Path(full(f)) for f in self.files]
-        self.given = [full(p) for p in self.given]
+        # Without os.path.normpath: behind a link, "link/../x" is not "x".
+        moved = {str(f): str(folder / f) for f in self.files if not f.is_absolute()}
+        self.files = [folder / f for f in self.files]
+        self.given = [str(folder / os.path.expanduser(p)) for p in self.given]
         for s in self.stats:
             s.path = moved.get(s.path, s.path)
         for p in self.timeline.patterns.values():
@@ -484,8 +482,9 @@ def looks_like_path(text: str) -> bool:
 def looks_like_log(text: str) -> bool:
     """True when a line starts like a log entry."""
     parser = TimeParser()
-    return any(is_log_line(line, parser) for line in text.splitlines()[:50])
-
-
-def is_log_line(line: str, parser: TimeParser) -> bool:
-    return line.startswith("{") and line.rstrip().endswith("}") and '"' in line or parser.find(line) is not None
+    for line in text.splitlines()[:50]:
+        if line.startswith("{") and line.rstrip().endswith("}") and '"' in line:
+            return True
+        if parser.find(line):
+            return True
+    return False

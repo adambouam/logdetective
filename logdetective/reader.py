@@ -88,9 +88,6 @@ _STAMPED_TRACE = re.compile(r"\s+(?:at \S|File \"|\.\.\. \d+ (?:more|common))|Tr
                             r"|[\w$]+(?:\.[\w$]+)+(?:Exception|Error)\b:")
 _SEVERITY = ("UNKNOWN", "DEBUG", "INFO", "WARN", "ERROR", "FATAL")
 _COMPOSE = re.compile(r"(?:([\w.-]{1,80}?)(?:[-_]\d+)?\s*\| |\[pod/[^/\]]{1,253}/([^\]]{1,253})\] )")
-# What grep puts in front: "app.log:12:", "app.log:", "12:", or with - on the lines of context.
-_GREP = re.compile(r"(?:(?P<path>[\w./\\@+~-]{0,250}[\w@+~]\.[A-Za-z][\w.]{0,40}|[\w./\\@+~-]{0,250}/[\w@+~-]{1,100})"
-                   r"[:-])?(?:(?!\d{4}-\d\d-\d\d)\d{1,9}[:-])?(?=[^:])")
 _ACCESS = re.compile(r"\" ([1-5]\d\d) (?:\d+|-)")
 _SERVICE_KV = re.compile(r"\b(?:service|app|component)=[\"']?([\w.-]+)")
 # In logfmt, level and service are stored separately, so they need not repeat in the message.
@@ -250,14 +247,14 @@ class LogReader:
             stats.denied = isinstance(exc, PermissionError)
             stats.problem = f"cannot read: {exc.strerror or exc}"
 
-    def read_stream(self, source, name: str, service: str = "") -> Iterator[Entry]:
-        """Read logs piped into the program."""
+    def read_stream(self, source, name: str, service: str = "", grep=None) -> Iterator[Entry]:
+        """Read logs piped into the program. `grep` is a GrepLines when grep has found them."""
         stats = self._new_source(name)
         stats.service = service
         try:
             with _open_text(source, stats) as stream:
                 if stream:
-                    yield from self._entries(stream, TimeParser(self.tz), stats)
+                    yield from self._entries(stream, TimeParser(self.tz), stats, grep)
         except (EOFError, zlib.error, OSError) as exc:
             stats.failed = True
             stats.problem = f"cannot read further than line {stats.lines} ({exc})"
@@ -298,9 +295,9 @@ class LogReader:
         self.stats.append(stats)
         yield from self._entries(io.StringIO(text, newline="\n"), TimeParser(self.tz), stats)
 
-    def _entries(self, stream, times: TimeParser, stats: FileStats) -> Iterator[Entry]:
+    def _entries(self, stream, times: TimeParser, stats: FileStats, grep=None) -> Iterator[Entry]:
         try:
-            yield from self._read_entries(stream, times, stats)
+            yield from self._read_entries(stream, times, stats, grep)
         finally:
             stats.assumed_year = times.assumed_year
             stats.assumed_zone = times.assumed_zone
@@ -308,8 +305,9 @@ class LogReader:
             stats.zone = str(self.tz)
             stats.assumed_date, stats.unclear_dates = times.assumed_date, times.unclear_dates
 
-    def _read_entries(self, stream, times: TimeParser, stats: FileStats) -> Iterator[Entry]:
-        default_service = stats.service or service_from_path(stats.path)
+    def _read_entries(self, stream, times: TimeParser, stats: FileStats, grep) -> Iterator[Entry]:
+        service = default_service = stats.service or service_from_path(stats.path)
+        found_in = ""
         current: Entry | None = None
         columns: _Columns | None = None  # for files whose header names the columns
         lines = _records(stream)
@@ -331,18 +329,28 @@ class LogReader:
             if self._on_progress and self._lines // PROGRESS_LINES != reported // PROGRESS_LINES:
                 self._on_progress(stats)
             reported = self._lines
-            if not line or line.isspace() or line.rstrip() == "--" or line.startswith("-- ") and _JOURNAL_NOTE.match(line):
+            if not line or line.isspace() or line.startswith("-- ") and _JOURNAL_NOTE.match(line):
                 continue
             if "\x1b" in line:
                 line = _ANSI.sub("", line)
+            if grep:
+                gap = line.rstrip() == "--"  # lines are missing here
+                path, line = (found_in, "") if gap else grep.split(line)
+                if current and (gap or path != found_in):
+                    stats.entries += 1
+                    yield _finish(current)
+                    current = None
+                found_in, service = path, grep.service(path) or default_service
+                if not line or line.isspace():
+                    continue
             if line[0] == "#" or stats.lines == 1:
                 header = _Columns.named_in(line)
                 if header or _W3C_NOTE.match(line):
                     columns = header or columns
                     continue
             try:
-                result = (columns.parse(line, times, default_service) if columns else None) or _parse(
-                    line, times, default_service, current)
+                result = (columns.parse(line, times, service) if columns else None) or _parse(
+                    line, times, service, current)
             except Exception:  # one strange line must never stop the scan
                 result = "unreadable"
             if isinstance(result, Entry):
@@ -593,9 +601,6 @@ def _parse(line: str, times: TimeParser, service: str, current: Entry | None):
         if current and _STAMPED_TRACE.match(body):
             return Attached(body)
     if found is None:
-        found_by_grep = _from_grep(line, times, service, current)
-        if found_by_grep:
-            return found_by_grep
         if line.startswith("<Event"):
             return _from_windows(line, times, service)
         second = _JUL_SECOND.match(line) if current and not current.extra else None
@@ -617,29 +622,6 @@ def _parse(line: str, times: TimeParser, service: str, current: Entry | None):
         body = rest[cri.end():]
         return _from_container(body, line, ts, times, service, current)
     return _from_text(prefix, rest, line, ts, service, glog, is_syslog)
-
-
-def _from_grep(line: str, times: TimeParser, service: str, current: Entry | None):
-    """A log line behind the file name or line number that grep adds."""
-    prefix = _GREP.match(line)
-    if not prefix or not prefix.end():
-        return None
-    body = line[prefix.end():]
-    if current and _STAMPED_TRACE.match(body):
-        return Attached(body)
-    counts = times.assumed_year, times.assumed_zone, times.assumed_date, times.unclear_dates
-    inner = None if body.startswith("{") else times.find(body)
-    # _parse() looks for the time again, which must not count twice.
-    times.assumed_year, times.assumed_zone, times.assumed_date, times.unclear_dates = counts
-    if not body.startswith("{") and (not inner or inner[1] > 1):
-        return None
-    if prefix["path"]:
-        service = service_from_path(prefix["path"])
-    entry = _parse(body, times, service, None)
-    if not isinstance(entry, Entry):
-        return None
-    entry.raw = cut(line, MAX_TEXT)
-    return entry
 
 
 def _ends_trace(line: str, current: Entry) -> bool:

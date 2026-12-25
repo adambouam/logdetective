@@ -61,14 +61,19 @@ What probably caused spike 1?
 About shell commands:
 
 - They run with your rights and can change or delete files, even though logdetective itself only reads logs.
-- Only what you type after a typed `!` is run, never pasted text that brings its own `!`, and nothing from a
-  log. When logdetective runs as root, for example with `sudo`, it asks once before running a command as root.
+- A command only runs when you typed the `!` yourself. Pasted text that brings its own is refused, and nothing
+  from a log is ever run. (Some terminals, and Windows for a single line, do not tell a paste from typing.
+  Even then, one pasted line only runs once you press Enter.) When logdetective runs as root, for example with `sudo`, it asks once before running a command as root.
 - They get no keyboard: programs that fill the screen (`vim`, `top`) or ask for a password need a normal
-  terminal. Of very long output, the first and the last 1,000 lines are shown.
+  terminal. Of very long output, the first and the last 1,000 lines are shown, and
+  2,000 characters of each.
+- Ctrl+C ends a command and what it started. One that runs as another user, for example with `sudo`, may refuse;
+  logdetective then tells you its process number. Programs left in the background end with logdetective.
 - Their output is shown as it is: secrets are not masked there.
 - When the output looks like a log, **Add as logs** puts all of it on the timeline, up to 200 MB:
-  `!docker logs -t shop`, `!ssh vm cat /var/log/app.log`, `!grep -A3 refused *.log`. Lines from a file that is
-  loaded already would count twice.
+  `!docker logs -t shop`, `!ssh vm cat /var/log/app.log`, `!grep -A3 refused *.log`. The file
+  names and line numbers that grep adds are understood. Lines from a file that is loaded already would count
+  twice.
 - Tab completes file names and the `!` commands you used before in this session.
 
 `logdetective -i logs/` opens the session with files already loaded. Most follow-ups are instant.
@@ -203,6 +208,7 @@ python3 -m tests.generate_logs --size-mb 500           # one big log, to measure
 | `report.py`, `template.html` | terminal, HTML and Markdown output |
 | `session.py`, `interactive.py`, `screen.py` | interactive mode: its logic, its commands, and its window |
 | `shell.py` | shell commands started with `!` |
+| `grep.py` | log lines behind the file names and numbers that grep adds |
 | `demo.py` | sample logs with a known cause |
 
 The interactive mode uses [prompt_toolkit](https://github.com/prompt-toolkit/python-prompt-toolkit)

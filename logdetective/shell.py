@@ -7,7 +7,9 @@ what the user types is ever run, never pasted text or anything from a log.
 from __future__ import annotations
 
 import glob
+import io
 import os
+import select
 import queue
 import re
 import shlex
@@ -19,14 +21,14 @@ import time
 from collections import deque
 from dataclasses import dataclass
 
-from logdetective.reader import _GENERIC_STEMS, _GREP, service_from_path
+from logdetective.grep import GrepLines, is_grep
+from logdetective.reader import _GENERIC_STEMS, LogReader, service_from_path
+from logdetective.redact import EMAIL, IP, SECRET, redact
 from logdetective.report import _CONTROL
-from logdetective.session import is_log_line
-from logdetective.timestamps import TimeParser
 
 HEAD = 1000  # lines shown at once; of longer output, the last lines follow at the end
 TAIL = 1000
-MAX_LINE = 5000  # characters shown of one line
+MAX_LINE = 2000  # characters shown of one line
 MAX_OPEN_LINE = 200_000  # bytes without a line end
 KEEP_BYTES = 200_000_000  # of one command's output, in case it is added as logs
 WINDOWS = os.name == "nt"
@@ -45,6 +47,7 @@ class Ended:
     lines: int
     left_out: int
     stopped: bool
+    survivor: int = 0  # process ID of a command that could not be stopped
 
 
 def is_root() -> bool:
@@ -100,23 +103,27 @@ def cd_target(command: str, before: str) -> str:
 
 
 class Kept:
-    """The complete output of a command, in a nameless temporary file that vanishes with it."""
+    """The complete output of a command, in a nameless temporary file that vanishes with it.
+    Raises OSError when there is no room for one."""
+
+    _file = None
 
     def __init__(self, command: str):
         self.command = command
+        self.folder = here()  # both must stay the same after a later !cd
+        self.service = service_of(command, self.folder)
         self.added = self.forgotten = self.cut = False
+        self.size = 0
         self._file = tempfile.TemporaryFile(buffering=0)  # its position is shared with read()
-        self._size = 0
 
     def write(self, data: bytes) -> None:
         if self.cut:
             return
-        room = KEEP_BYTES - self._size
         try:
-            written = self._file.write(data[:room]) or 0
+            written = self._file.write(data[:KEEP_BYTES - self.size]) or 0
         except OSError:  # the disk is full; the output is still shown
             written = 0
-        self._size += written
+        self.size += written
         self.cut = written < len(data)
 
     def forget(self) -> None:
@@ -125,39 +132,83 @@ class Kept:
             self._file.close()
 
     def __del__(self):
-        self._file.close()
+        if self._file:
+            self._file.close()
 
     def lines_of_log(self) -> bool:
         """Does it look like a log, rather than a list that happens to contain a date?"""
         self._file.seek(0)
-        text = _CODES.sub("", self._file.read(65536).decode("utf-8", "replace"))
-        lines = [line for line in text.splitlines() if line.strip()][:200]
-        parser = TimeParser()
-        hits = [is_log_line(line, parser) or is_log_line(_GREP.sub("", line, count=1), parser) for line in lines]
-        return sum(hits) >= 2 and (hits[0] or sum(hits) * 4 >= len(hits))
+        sample = self._file.read(65536)
+        if len(sample) == 65536:
+            sample = sample[:sample.rfind(b"\n") + 1] or sample
+        reader = LogReader()
+        entries = list(self._entries(reader, io.BufferedReader(io.BytesIO(sample))))
+        lines = sum(1 for line in sample.splitlines() if line.strip())
+        return len(entries) >= 2 and (entries[0].line == 1 or
+                                      (len(entries) + reader.stats[0].attached) * 4 >= lines)
 
     def read(self, reader):
         """The entries in it. May be called again, for tracing and /reload."""
         self._file.seek(0)
         with open(os.dup(self._file.fileno()), "rb") as again:
-            yield from reader.read_stream(again, f"!{self.command}", self.service)
+            yield from self._entries(reader, again)
 
-    @property
-    def service(self) -> str:
-        """What the command is about: 'docker logs -t shop' -> shop."""
-        words = []
-        parts = shlex.shlex(self.command, posix=not WINDOWS, punctuation_chars=True)
-        parts.whitespace_split, parts.commenters = True, ""
-        try:
-            for word in parts:
-                if not word.strip("();<>|&"):  # only the first command, without its redirections
-                    break
-                words.append(word.strip("\"'"))
-        except ValueError:  # an open quote
-            pass
-        names = [w for w in words[1:] if w.strip() and not re.match(r"[-\d+]|\w+=", w)]
-        name = service_from_path(names[-1].split()[-1]) if names else ""
-        return name if name and name.lower() not in _GENERIC_STEMS | {"*"} else words[0] if words else ""
+    def _entries(self, reader, stream):
+        grep = GrepLines(self.folder) if is_grep(self.command) else None
+        yield from reader.read_stream(stream, f"!{self.command}", self.service, grep)
+
+
+# Options without a value. After any other one, the next word is its value: "-n prod".
+_SWITCHES = {"-t", "-f", "-F", "-tf", "-ft", "-it", "-r", "-R", "--timestamps", "--follow", "--previous", "--no-pager"}
+_READERS = {"cat", "zcat", "tail", "head", "less", "more", "type", "tac", "sort", "uniq", "sed", "awk", "cut"}
+_LOG_COMMANDS = {"docker", "podman", "kubectl", "oc", "nerdctl"}
+
+
+def service_of(command: str, folder: str) -> str:
+    """What a command is about: 'docker logs -t shop' -> shop. Never a secret from its options."""
+    hidden = redact(command)
+    for mark in (SECRET, EMAIL, IP):
+        hidden = hidden.replace(mark, "=")
+    parts, words = shlex.shlex(hidden, posix=not WINDOWS, punctuation_chars=True), []
+    parts.whitespace_split, parts.commenters = True, ""
+    try:
+        for word in parts:
+            if not word.strip("();<>|&"):  # only the first command, without its redirections
+                break
+            words.append(word.strip("\"'"))
+    except ValueError:  # an open quote
+        pass
+    while words and (words[0] == "sudo" or re.match(r"\w+=", words[0])):
+        words.pop(0)
+    if not words:
+        return ""
+    program = re.split(r"[/\\]", words[0])[-1]
+    reads_files = program in _READERS or is_grep(program + " ")
+    names, option, unit = [], "", ""
+    for word in words[1:]:
+        if word.startswith("-") and word != "-":
+            unit = word.partition("=")[2] if word.startswith("--unit=") else unit
+            option = "" if "=" in word or word in _SWITCHES or reads_files else word
+            continue
+        if option in ("-u", "--unit") and program == "journalctl":
+            unit = word
+        if not option and not re.fullmatch(r"\+?\d+", word):
+            names.append(word)
+        option = ""
+    if program == "journalctl":
+        names = [unit.removesuffix(".service")] if unit else []
+    elif program == "ssh" and len(names) > 1:
+        return service_of(" ".join(names[1:]), "/")  # its files are not here
+    elif program in _LOG_COMMANDS:
+        after = names.index("logs") + 1 if "logs" in names else len(names)
+        names = names[after:after + 1]
+    elif is_grep(program + " "):
+        names = names[1:]  # the first one is what it looks for
+    if names and re.fullmatch(r"(?:[A-Za-z]:)?[\w.@/\\~+ -]{1,300}", names[-1]):
+        name = service_from_path(os.path.join(folder, names[-1]))
+        if name.lower() not in _GENERIC_STEMS:
+            return name
+    return program
 
 
 class _Output:
@@ -183,7 +234,7 @@ class _Output:
         self.count += len(lines)
         if room and lines:
             self.show([_text(line) for line in lines[:room]])
-        self._tail.extend(lines[room:])
+        self._tail.extend(map(_last_state, lines[room:]))
 
     def close(self) -> int:
         """Show the rest. Returns how many lines were left out."""
@@ -197,8 +248,13 @@ class _Output:
         return left_out
 
 
+def _last_state(raw: bytes) -> bytes:
+    """Of a progress bar, only how it ended; of a very long line, only the beginning."""
+    return raw.rstrip(b"\r").rsplit(b"\r", 1)[-1][:MAX_LINE * 4]
+
+
 def _text(raw: bytes) -> str:
-    raw = raw.rstrip(b"\r").rsplit(b"\r", 1)[-1][:MAX_LINE * 4]  # of a progress bar, only its last state
+    raw = _last_state(raw)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -220,39 +276,126 @@ def _start(command: str, width: int) -> subprocess.Popen:
     return subprocess.Popen([shell, "-c", command], start_new_session=True, **options)
 
 
-def _stop(process: subprocess.Popen) -> None:
-    """End the command and everything it started, politely at first."""
+_left: dict[int, object] = {}  # what may still run, by process group: the process, or on Windows its job
+
+
+def _stop(process: subprocess.Popen) -> bool:
+    """End the command and everything it started, politely at first. False if it still runs."""
     if WINDOWS:
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], stdin=subprocess.DEVNULL,
-                       capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-        process.wait(5)
-        return
+        job = _left.pop(process.pid, None)
+        if job:
+            job.end()
+        else:
+            try:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], stdin=subprocess.DEVNULL,
+                               capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                process.kill()
+        try:
+            process.wait(5)
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+    return _stop_group(process)
+
+
+def _stop_group(process: subprocess.Popen) -> bool:
+    group = process.pid
     for sign in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
         try:
-            os.killpg(process.pid, sign)
+            os.killpg(group, sign)
         except ProcessLookupError:
-            return
-        try:
-            process.wait(0.5)
-        except subprocess.TimeoutExpired:
+            break
+        except PermissionError:  # it runs as another user, for example through sudo
+            return False
+        until = time.monotonic() + 0.5
+        while time.monotonic() < until:  # time to clean up, also for what the command started
+            process.poll()  # until then, one that has ended counts as alive
+            if not _is_alive(group):
+                break
+            time.sleep(0.02)
+        else:
             continue
-        try:
-            os.killpg(process.pid, 0)  # did something it started survive?
-        except (ProcessLookupError, PermissionError):
-            return
+        break
+    alive = _is_alive(group)
+    if not alive:
+        _left.pop(group, None)
+    return not alive
+
+
+def _is_alive(group: int) -> bool:
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def stop_all() -> None:
+    """Called when logdetective ends: programs left in the background end with it."""
+    for group in list(_left):
+        if WINDOWS:
+            _left.pop(group).end()
+        else:
+            _stop_group(_left[group])
+
+
+class _Job:
+    """A Windows job object. All that a command starts belongs to it, and Windows ends it together
+    with logdetective, whatever way that ends."""
+
+    def __init__(self, process: subprocess.Popen):
+        import ctypes
+        from ctypes import wintypes
+
+        size, number = ctypes.c_size_t, wintypes.DWORD
+
+        class Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            _fields_ = [("times", ctypes.c_int64 * 2), ("flags", number), ("working_set", size * 2),
+                        ("processes", number), ("affinity", size), ("priority", number), ("scheduling", number),
+                        ("io", ctypes.c_uint64 * 6), ("memory", size * 4)]
+
+        self._api = api = ctypes.WinDLL("kernel32", use_last_error=True)
+        api.CreateJobObjectW.restype = wintypes.HANDLE
+        api.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        api.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, number]
+        api.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        api.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        api.CloseHandle.argtypes = [wintypes.HANDLE]
+        limits = Limits(flags=0x2000)  # KILL_ON_JOB_CLOSE
+        self._handle = api.CreateJobObjectW(None, None)
+        if not (self._handle and api.SetInformationJobObject(self._handle, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+                and api.AssignProcessToJobObject(self._handle, int(process._handle))):
+            error = ctypes.WinError(ctypes.get_last_error())
+            if self._handle:
+                api.CloseHandle(self._handle)
+            raise error
+
+    def end(self) -> None:
+        self._api.TerminateJobObject(self._handle, 1)
+        self._api.CloseHandle(self._handle)
 
 
 def run(command: str, width: int, show, progress, stopped, kept: Kept | None = None) -> Ended:
     """Run a command and hand over its output: `show(lines)` as it comes, `progress(count)` now and
     then. It ends early once `stopped()` is true. `kept` gets a copy of all output."""
     process = _start(command, width)
+    try:
+        _left[process.pid] = _Job(process) if WINDOWS else process
+    except OSError:  # taskkill has to do
+        pass
     chunks: queue.Queue[bytes] = queue.Queue(maxsize=32)  # full while we are busy, so it has to wait
-    finished = threading.Event()
+    finished, abandoned = threading.Event(), threading.Event()
 
     def pump() -> None:
         while True:
             try:
-                data = os.read(process.stdout.fileno(), 65536)
+                # Whoever survives a stop gets a closed pipe, which ends most programs that write.
+                while not WINDOWS and not abandoned.is_set() and not select.select([process.stdout], [], [], 0.2)[0]:
+                    pass
+                data = b"" if abandoned.is_set() else os.read(process.stdout.fileno(), 65536)
             except (OSError, ValueError):
                 data = b""
             # A program left in the background may go on writing. Nobody reads that any more.
@@ -267,7 +410,7 @@ def run(command: str, width: int, show, progress, stopped, kept: Kept | None = N
                 return
 
     threading.Thread(target=pump, daemon=True).start()
-    output, ended, quiet, reported = _Output(show, kept), False, 0, 0.0
+    output, ended, quiet, reported, survivor = _Output(show, kept), False, 0, 0.0, 0
     try:
         while not stopped():
             if time.monotonic() - reported > 0.1:
@@ -294,11 +437,16 @@ def run(command: str, width: int, show, progress, stopped, kept: Kept | None = N
         was_stopped = True
         raise
     finally:
-        if was_stopped:
-            _stop(process)
-            time.sleep(0.05)
-            while not chunks.empty():  # last words, such as the statistics of ping
-                output.feed(chunks.get())
-        finished.set()
+        try:
+            if was_stopped:
+                survivor = 0 if _stop(process) else process.pid
+                time.sleep(0.05)
+                for _ in range(chunks.qsize()):  # last words, such as the statistics of ping
+                    output.feed(chunks.get())
+                abandoned.set()
+        finally:
+            finished.set()
+        if not WINDOWS and process.poll() is not None and not _is_alive(process.pid):
+            _left.pop(process.pid, None)
     left_out = output.close()
-    return Ended(process.poll() or 0, output.count, left_out, was_stopped)
+    return Ended(process.poll() or 0, output.count, left_out, was_stopped, survivor)

@@ -10,8 +10,12 @@ from unittest import mock
 
 from logdetective import shell
 from logdetective.reader import LogReader
+from logdetective.redact import redact
 from tests.helpers import TempDirTest
-from tests.test_interactive import ENTER, ESC, SessionTest, paste
+from tests.test_interactive import ENTER, ESC, SessionTest, paste  # makes the bundled packages importable
+
+from logdetective.interactive import last_word, quoted
+from logdetective.screen import wrap
 
 POSIX = os.name == "posix"
 
@@ -22,6 +26,12 @@ def python(code: str) -> str:
 
 
 class Running(TempDirTest):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(os.chdir, os.getcwd())
+        self.addCleanup(shell.stop_all)
+        os.chdir(self.dir)
+
     def run_it(self, command, stop_after=None):
         self.shown, began = [], time.monotonic()
         return shell.run(command, 80, self.shown.extend, lambda count: None,
@@ -54,6 +64,67 @@ class Running(TempDirTest):
         self.assertTrue(ended.stopped)
         time.sleep(3)
         self.assertFalse(proof.exists())
+
+    def alive(self, proof):
+        """Is something still writing to this file?"""
+        size = proof.stat().st_size
+        time.sleep(0.4)
+        return proof.stat().st_size > size
+
+    def background(self):
+        """A command that leaves a program behind."""
+        proof = self.dir / "proof"
+        (self.dir / "child.py").write_text(
+            f"import time\nwhile True:\n open('{proof.as_posix()}', 'a').write('x'); time.sleep(.05)")
+        (self.dir / "parent.py").write_text(
+            "import subprocess, sys, os, time\n"
+            f"subprocess.Popen([sys.executable, r'{self.dir / 'child.py'}'], stdout=subprocess.DEVNULL, "
+            "stderr=subprocess.DEVNULL)\ntime.sleep(1)")
+        self.run_it(f'"{sys.executable}" "{self.dir / "parent.py"}"')
+        return proof
+
+    def test_programs_in_the_background_end_with_logdetective(self):
+        proof = self.background()
+        self.assertTrue(self.alive(proof))
+        shell.stop_all()
+        self.assertFalse(self.alive(proof))
+        self.assertFalse(shell._left)
+
+    @unittest.skipUnless(POSIX, "needs Unix signals")
+    def test_a_command_of_another_user_is_reported(self):
+        threads = threading.active_count()
+        with mock.patch.object(shell.os, "killpg", side_effect=PermissionError):
+            ended = self.run_it("exec sleep 30", stop_after=0.3)
+        self.assertGreater(ended.survivor, 0)
+        time.sleep(0.5)
+        self.assertLessEqual(threading.active_count(), threads)
+        shell.stop_all()
+        self.assertFalse(shell._left)
+
+    @unittest.skipUnless(POSIX, "needs Unix signals")
+    def test_everything_gets_time_to_clean_up(self):
+        proof = self.dir / "clean"
+        child = f"import signal,time,sys; signal.signal(2, signal.SIG_IGN); signal.signal(15, lambda *a: " \
+                f"(time.sleep(.2), open('{proof}', 'w').close(), sys.exit())); time.sleep(30)"
+        (self.dir / "child.py").write_text(child)
+        self.run_it(f"'{sys.executable}' '{self.dir}/child.py' & sleep 30", stop_after=1)
+        self.assertTrue(proof.exists())
+
+    @unittest.skipUnless(POSIX, "needs setsid")
+    def test_a_program_in_its_own_session_ends_when_it_writes(self):
+        self.run_it("setsid sh -c 'echo $$ > pid; while :; do echo x; sleep .05; done'; echo", stop_after=0.5)
+        time.sleep(0.6)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((Path.cwd() / "pid").read_text()), 0)
+
+    def test_wide_output_needs_little_memory_and_time(self):
+        ended = self.run_it(python("[print('a' * 100000) for i in range(3000)]"))
+        self.assertEqual(ended.left_out, 1000)
+        self.assertLess(sum(map(len, self.shown)), 5_000_000)
+        began = time.monotonic()
+        for line in self.shown:
+            wrap([("", line)], 80)
+        self.assertLess(time.monotonic() - began, 1)
 
     @unittest.skipUnless(POSIX, "needs a Unix shell")
     def test_a_program_in_the_background_is_not_waited_for(self):
@@ -102,19 +173,39 @@ class AsLogs(TempDirTest):
 
     def test_what_looks_like_a_log(self):
         for text in ("\n".join(LINES), "\x1b[31m2026-03-10 09:00:00\x1b[0m a\n2026-03-10 09:00:01 b",
-                     '{"time": "2026-03-10T09:00:00Z"}\n{"time": "2026-03-10T09:00:01Z"}',
-                     "app.log:7:2026-03-10 09:00:00 a\napp.log:9:2026-03-10 09:00:01 b"):
+                     '{"time": "2026-03-10T09:00:00Z"}\n{"time": "2026-03-10T09:00:01Z"}'):
             self.assertTrue(self.kept("x", text).lines_of_log(), text[:60])
         for text in ("", ":\n::\n", "2026-03-10 09:00:00\n", "total 4\n" * 9 + "2026-03-10 09:00:00 a\n2026-03-10 09:00:01 b",
                      "README.md\nsetup.py"):
             self.assertFalse(self.kept("x", text).lines_of_log(), text[:60])
 
     def test_the_service_comes_from_the_command(self):
-        for command, service in (("docker logs -t shop 2>&1", "shop"), ("kubectl logs deploy/shop --tail=5", "shop"),
-                                 ("tail -n 100 /srv/orders.log | grep x", "orders"), ("dmesg", "dmesg"),
-                                 ('grep -E "ERROR|WARN" jboss.log | head', "jboss"), ("ssh vm 'docker logs shop'", "shop"),
-                                 ("cat *.log", "cat"), ("", "")):
-            self.assertEqual(self.kept(command, "").service, service, command)
+        for command, service in (
+                ("docker logs -t shop 2>&1", "shop"), ("kubectl logs deploy/shop --tail=5", "shop"),
+                ("kubectl logs shop -n prod", "shop"), ("journalctl -u nginx --since yesterday", "nginx"),
+                ("journalctl -u nginx.service -o short-iso", "nginx"), ("dmesg", "dmesg"), ("cat *.log", "cat"),
+                ("tail -n 100 /srv/orders.log | grep x", "orders"), ("", ""), ("echo 'open", "echo"),
+                ('grep -E "ERROR|WARN" jboss.log | head', "jboss"), ("ssh vm 'docker logs shop'", "shop")):
+            if POSIX or "'" not in command:
+                self.assertEqual(shell.service_of(command, "/srv/x"), service, command)
+
+    def test_the_service_is_never_a_secret(self):
+        for command in ("docker logs shop --token hunter2secret", "cat l.txt -u admin:hunter2secret",
+                        "curl https://x/shop.log -H 'X-Api-Key: hunter2secret'", "mysql -phunter2secret",
+                        "mysql -h x -phunter2secret db", "sshpass -p hunter2secret ssh vm dmesg",
+                        "redis-cli -h x -a hunter2secret", "curl --user=me:hunter2secret x.log"):
+            self.assertNotIn("hunter2secret", shell.service_of(command, "/srv/x"), command)
+            self.assertNotIn("hunter2secret", redact(command), command)
+
+    def test_the_service_stays_after_changing_the_folder(self):
+        for name in ("shop", "orders"):
+            (self.dir / name).mkdir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.dir / "shop")
+        text = "app.log:2026-03-10 09:00:00 a\napp.log:2026-03-10 09:00:01 b"
+        kept = self.kept("grep -H x app.log", text)
+        os.chdir(self.dir / "orders")
+        self.assertEqual({e.service for e in kept.read(LogReader())}, {"shop"})
 
     def test_it_can_be_read_again_and_is_limited(self):
         with mock.patch.object(shell, "KEEP_BYTES", 100):
@@ -133,15 +224,83 @@ class AsLogs(TempDirTest):
             entries = list(kept.read(LogReader()))
             self.assertEqual((len(entries), entries[0].message[:6]), (3000, "step 0"))
 
-    def test_lines_found_by_grep(self):
-        text = ("logs/orders.log:12:2026-03-10 09:00:00 ERROR one\nlogs/orders.log-13-\tat a.b.C(D.java:1)\n--\n"
-                "pay.log:2026-03-10 09:00:01 WARN two\n14:2026-03-10 09:00:02 INFO three\n")
+    def grep(self, text, command="grep -n x"):
         reader = LogReader()
-        entries = list(self.kept("grep -n", text).read(reader))
-        self.assertEqual((reader.stats[0].assumed_zone, reader.stats[0].skipped), (3, 0))
-        self.assertEqual([(e.service, e.level, e.message.split("\n")[0]) for e in entries],
-                         [("orders", "ERROR", "one"), ("pay", "WARN", "two"), ("grep", "INFO", "three")])
-        self.assertEqual({e.ts // 60 for e in entries}, {entries[0].ts // 60})  # the date is not cut
+        entries = list(self.kept(command, text).read(reader))
+        return entries, reader.stats[0]
+
+    def test_lines_found_by_grep(self):
+        T = "2026-03-10 09:00:0"
+        for name, text, expected in (
+                ("numbers", f"12:{T}0 ERROR one\n14:{T}1 WARN two", ["one", "two"]),
+                ("files", f"a.log:{T}0 ERROR one\nb/c.log:{T}1 WARN two", ["one", "two"]),
+                ("both", f"a.log:12:{T}0 ERROR one\n/var/log/syslog:14:{T}1 WARN two", ["one", "two"]),
+                ("no prefix", f"{T}0 ERROR one\n{T}1 WARN a.b:{T}1 two", ["one", f"a.b:{T}1 two"]),
+                ("level first", f"a.log:12:ERROR {T}0 one\na.log:13:WARN {T}1 two", ["one", "two"]),
+                ("Tomcat", "catalina.out:10-Mar-2026 09:00:00.000 INFO [main] one\n"
+                           "catalina.out:10-Mar-2026 09:00:01.000 INFO [main] two", ["one", "two"]),
+                ("time of day", "pay.log:09:15:30 ERROR one\npay.log:09:15:31 ERROR two", ["one", "two"]),
+                ("syslog", "syslog:12:Mar 10 09:00:00 vm app[1]: one\nsyslog:15:Mar 10 09:00:01 vm app[1]: two",
+                 ["one", "two"]),
+                ("dated name", f"app.log.2026-03-10:{T}0 one\napp.log.2026-03-10:{T}1 two", ["one", "two"]),
+                ("Windows", f"C:\\logs\\pay.log:12:{T}0 one\nC:\\logs\\pay.log:13:{T}1 two", ["one", "two"]),
+                ("JSON", 'a.log:3:{"time": "2026-03-10T09:00:00Z", "msg": "one"}\n'
+                         'a.log:4:{"time": "2026-03-10T09:00:01Z", "msg": "two"}', ["one", "two"])):
+            with self.subTest(name):
+                entries, stats = self.grep(text)
+                self.assertEqual((len(entries), stats.skipped), (2, 0))
+                for entry, message in zip(entries, expected):
+                    self.assertIn(message, entry.message)
+                    self.assertNotIn(".log:", entry.message.replace("a.b:", ""))
+                self.assertTrue(self.kept("grep x", text).lines_of_log())
+
+    def test_grep_names_the_service_and_the_date_stays_whole(self):
+        entries, stats = self.grep("logs/orders.log:12:2026-03-10 09:00:00 ERROR one\npay.log:7:2026-03-10 09:00:01 WARN two")
+        self.assertEqual([e.service for e in entries], ["orders", "pay"])
+        self.assertEqual((entries[1].ts - entries[0].ts, stats.assumed_zone), (1, 2))
+
+    def test_access_logs_lose_the_prefix(self):
+        line = '10.0.0.1 - - [10/Mar/2026:09:00:0{} +0000] "GET /x HTTP/1.1" 500 12'
+        entries, _ = self.grep("".join(f"shop.log:{i}:{line.format(i)}\n" for i in (1, 2)))
+        self.assertEqual({e.service for e in entries}, {"shop"})
+        self.assertNotIn("shop.log", entries[0].message)
+
+    def test_traces_stay_with_their_own_file(self):
+        entries, _ = self.grep("a.log:1:2026-03-10 09:00:00 ERROR one\n--\nb.log-40-\tat x.Y(Z.java:1)\n"
+                               "b.log:41:2026-03-10 09:00:01 ERROR two\nb.log-42-\tat x.Q(Z.java:2)\n")
+        self.assertEqual([len(e.extra) for e in entries], [0, 1])
+        entries, stats = self.grep(
+            "a.log:1:2026-03-10 09:00:00 ERROR one\na.log-2-Traceback (most recent call last):\n"
+            "a.log-3-  File \"x.py\", line 1, in go\na.log-4-    go()\na.log-5-ValueError: bad\n")
+        self.assertEqual((len(entries[0].extra), stats.skipped), (4, 0))
+
+    def test_ordinary_logs_have_no_prefix(self):
+        """What looks like one in a file is text, and must not disturb the lines after it."""
+        for text in ("09:15:30 INFO start\nuser.id:1234567890\n09:15:31 ERROR disk full\n",
+                     "09:15:30 INFO start\nbackup/db.sql:2026-03-10 09:00:00 done\n09:15:31 ERROR disk full\n",
+                     "2026-03-10 09:15:30 INFO a\n404-1234567890 called\n2026-03-10 09:15:31 INFO b\n",
+                     "2026-03-10 09:15:30 INFO a\ncache/42:1700000000\n--\n2026-03-10 09:15:31 INFO b\n"):
+            for entries in (list(self.kept("cat x", text).read(LogReader())), list(LogReader().read_text(text, "x"))):
+                self.assertEqual(len(entries), 2, text)
+                self.assertLess(entries[1].ts - entries[0].ts, 2)
+
+
+class Completing(unittest.TestCase):
+    def test_the_last_word(self):
+        for text, word in (("!cat my", "my"), ("!cat 'my d", "my d"), ("!cat 'my dir'/a", "my dir/a"), ("!a;b", "b"), ("!", "")):
+            if POSIX or "'" not in text:
+                self.assertEqual(last_word(text)[1], word)
+
+    @unittest.skipUnless(POSIX, "Unix quoting")
+    def test_file_names_are_only_names(self):
+        for path, written in (("a.log", "a.log"), ("my dir", "'my dir'"), ("x;touch pwned", "'x;touch pwned'"),
+                              ("$(id)", "'$(id)'"), ("-rf", "./-rf"), ("~/a b", "~/'a b'"), ("a\nb", ""), ("\x1bc", "")):
+            self.assertEqual(quoted(path), written)
+
+    @unittest.skipIf(POSIX, "Windows quoting")
+    def test_file_names_are_only_names_on_windows(self):
+        for path, written in (("a.log", "a.log"), ("my dir", '"my dir"'), ("x&calc", '"x&calc"'), ("%PATH%", "")):
+            self.assertEqual(quoted(path), written)
 
 
 class InTheWindow(SessionTest):
@@ -245,6 +404,84 @@ class InTheWindow(SessionTest):
     def test_log_text_with_a_mark_is_still_a_log(self):
         text = self.play(paste("!! start\n2026-03-10 09:00:00 ERROR disk full\n2026-03-10 09:00:01 ERROR disk full"), ENTER)
         self.assertIn("2 entries", text)
+
+    @unittest.skipUnless(POSIX, "such names do not exist on Windows")
+    def test_tab_writes_names_with_quotes(self):
+        (self.dir / "x;touch pwned").write_text("inside")
+        (self.dir / "my dir").mkdir()
+        text = self.play("!cat x", "\t", ENTER, ENTER, "!cd my", "\t", ENTER, ENTER)
+        self.assertIn("inside", text)
+        self.assertFalse((self.dir / "pwned").exists())
+        self.assertEqual(Path.cwd().name, "my dir")
+
+    def test_a_pasted_mark_never_counts_as_typed(self):
+        with mock.patch.object(shell, "run") as run:
+            text = self.play("x", paste("!echo pwned"), "\x01", "\x1b[3~", ENTER, "\x10", ENTER)
+        run.assert_not_called()
+        self.assertIn("Pasted lines are never run", text)
+
+    def test_history_may_repeat_a_command(self):
+        text = self.play("!echo again", ENTER, "\x10", ENTER)
+        self.assertEqual(self.results.count("again"), 4)
+        self.assertNotIn("never run", text)
+
+    def test_spaces_before_the_mark(self):
+        self.play("  !echo hi")
+        self.assertIn("\u2500 shell \u2500", self.screens[1])
+
+    def test_no_room_for_a_temporary_file(self):
+        with mock.patch.object(shell.tempfile, "TemporaryFile", side_effect=FileNotFoundError("none")):
+            text = self.play("!echo still works", ENTER)
+        self.assertEqual(self.results.count("still works"), 2)
+        self.assertNotIn("Add as logs", text)
+
+    def test_a_question_as_root_is_not_asked_later(self):
+        with mock.patch.object(shell, "is_root", lambda: True):
+            self.play("!echo aaa >> A", ENTER, "!echo bbb", ENTER, ENTER, ENTER, ESC, ENTER)
+        self.assertFalse((self.dir / "A").exists())
+        self.assertNotIn("Run it as root ]", self.screens[-1])
+
+    def test_a_command_does_not_start_after_leaving(self):
+        slow = shell.Kept.__init__
+
+        def init(kept, command):
+            time.sleep(0.5)
+            slow(kept, command)
+        with mock.patch.object(shell.Kept, "__init__", init):
+            code = f"import time; time.sleep(1); open('{(self.dir / 'late').as_posix()}', 'w')"
+            self.shell = None
+            self.leave_during("!" + python(code))
+        time.sleep(1.5)
+        self.assertFalse((self.dir / "late").exists())
+
+    def leave_during(self, command):
+        def leave():
+            while not (self.shell and self.shell.screen.busy is False):
+                time.sleep(0.01)
+            while not self.shell.screen.busy:
+                time.sleep(0.01)
+            time.sleep(0.1)
+            self.shell.screen.close()
+        threading.Thread(target=leave, daemon=True).start()
+        try:
+            self.play(command, ENTER)
+        except (AssertionError, AttributeError):
+            pass  # the window is gone while the test still wants to look at it
+
+    @unittest.skipUnless(POSIX, "links need rights on Windows")
+    def test_a_path_behind_a_link_stays_the_same_file(self):
+        (self.dir / "real" / "deep").mkdir(parents=True)
+        (self.dir / "link").symlink_to(self.dir / "real" / "deep")
+        (self.dir / "real" / "pay.log").write_text("\n".join(LINES))
+        text = self.play("!cd real", ENTER, "/reload", ENTER, paths=["link/../pay.log"])
+        self.assertNotIn("cannot read", text)
+        self.assertEqual(self.shell.case.timeline.count, 70)
+
+    def test_a_secret_in_an_option_is_in_no_report(self):
+        self.play(self.log_command() + " -u admin:hunter2secret", ENTER, ENTER, "/case", ENTER, "/report", ENTER)
+        files = [p.read_text(encoding="utf-8") for p in (*self.dir.glob("*.md"), *self.dir.glob("*.html"))]
+        self.assertEqual(len(files), 2)
+        self.assertNotIn("hunter2secret", "".join(files))
 
     def test_root_has_to_agree_once(self):
         command = "!" + python("print('an' + 'swer')")

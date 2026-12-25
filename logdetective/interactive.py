@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -70,6 +72,8 @@ class Shell:
         self._copyable = ""
         self._last_folder = ""  # where '!cd -' goes
         self._root_allowed = False
+        self._root_question: Menu | None = None  # belongs to one command, so it is asked and forgotten
+        self.typed_commands: set[str] = set()  # they may be repeated from the history
         self._output: shell.Kept | None = None  # of the last command, until the next one
         self._crash: BaseException | None = None
         self.screen = Screen(self, input, self.output, ShellCompleter(self), InMemoryHistory())
@@ -109,20 +113,41 @@ class Shell:
         # seconds: every read restarts the time after which it must let the other thread run.
         interval = sys.getswitchinterval()
         sys.setswitchinterval(0.0005)
+        signals = self._watch_signals()
         try:
             self.screen.app.run(pre_run=worker.start)
         except EOFError:  # the terminal is gone
             pass
         finally:
-            self.screen.stop = True
+            self.screen.closing = True
             self.screen.events.put(("quit", None))
             worker.join(timeout=3)
+            shell.stop_all()
             sys.setswitchinterval(interval)
+            for number, handler in signals.items():
+                signal.signal(number, handler)
         if self._crash:
             raise self._crash
         if not worker.is_alive():
             self.farewell()
         return 0
+
+    def _watch_signals(self) -> dict:
+        """Leave no shell command behind when the terminal is closed or logdetective is ended."""
+        if threading.current_thread() is not threading.main_thread():
+            return {}
+
+        def end(number, _):
+            self.screen.closing = True
+            if number == signal.SIGTERM:
+                self.screen.close()
+                return
+            shell.stop_all()  # the terminal is gone, so there is no window to close
+            signal.signal(number, signal.SIG_DFL)
+            os.kill(os.getpid(), number)
+
+        return {number: signal.signal(number, end)
+                for number in (signal.SIGTERM, getattr(signal, "SIGHUP", None)) if number}
 
     def _work(self, paths: list[str], sources: list, title: str) -> None:
         try:
@@ -149,7 +174,7 @@ class Shell:
                     self._perform(value.action)
                 else:
                     self.echo(value)
-                    self._perform(lambda: self.submit(value))
+                    self._perform(lambda: self.submit(value, typed=kind == "text"))
         except Quit:
             pass
         except BaseException as exc:  # shown once the window is closed
@@ -186,6 +211,9 @@ class Shell:
 
     def _perform(self, action) -> None:
         self._outdated = self._keep_copy = False
+        question, self._root_question = self._root_question, None
+        if question and self.menu is question:  # Enter must never answer it for a later command
+            self.menu = self.previous.pop() if self.previous else self.home()
         menu = self._attempt(action)
         if self._outdated:  # Esc must not lead back to patterns and numbers that are gone
             self.previous = []
@@ -213,17 +241,19 @@ class Shell:
                        + (" Your logs are still loaded." if self.case.loaded else ""))
         return None
 
-    def submit(self, text: str) -> Menu | None:
-        """Decide what the user meant. Order matters: the most explicit form wins."""
+    def submit(self, text: str, typed: bool = True) -> Menu | None:
+        """Decide what the user meant. Order matters: the most explicit form wins. `typed` is False
+        when the text starts with a ! that was pasted."""
         text = text.strip()
         waiting, self.waiting_for_id = self.waiting_for_id, False
         if not text:
             return None
         numbers = [int(n) for n in PASTE.findall(text)]
         if text.startswith("!") or any(re.fullmatch("!.*", self.pastes.get(n, "")) for n in numbers):
-            if numbers:
+            if numbers or not typed:
                 raise ValueError("Pasted lines are never run. To run a command, type ! yourself, then type or "
                                  "paste the command on one line.")
+            self.typed_commands.add(text)
             return self.cmd_shell(text[1:].strip())
         pasted = [self.pastes.pop(n) for n in numbers if n in self.pastes]
         if pasted:
@@ -347,7 +377,7 @@ class Shell:
             self.screen.show_status("")
 
     def _progress(self, stats) -> None:
-        if self.screen.stop:
+        if self.screen.stop or self.screen.closing:
             raise Stopped
         time.sleep(0.001)  # whatever the scan does, the window gets a turn here
         seconds = time.monotonic() - self._scan_started
@@ -639,28 +669,36 @@ class Shell:
         if shell.is_root() and not self._root_allowed:
             def allowed():
                 self._root_allowed = True
-                self.menu = self.previous.pop()
                 return self.run_shell(command)
-            return Menu(f"logdetective runs as root, so this command would too: {clean(command, 200)}",
-                        [], [option("Run it as root", allowed)])
+            self._root_question = Menu(
+                f"logdetective runs as root, so this command would too: {clean(command, 200)}",
+                [], [option("Run it as root", allowed)])
+            return self._root_question
         return self.run_shell(command)
 
     def run_shell(self, command: str) -> Menu | None:
         screen, began = self.screen, time.monotonic()
         if self._output:
             self._output.forget()
-        output = self._output = shell.Kept(command)
+        try:
+            output = shell.Kept(command)
+        except OSError:  # no room for a temporary file, just when df -h is needed most
+            output = None
+        self._output = output
         screen.stop, screen.scanning = False, True
         try:
             ended = shell.run(
                 command, self.width, lambda lines: self.print([[("", line)] for line in lines]),
                 lambda count: screen.show_status(f"Running {clean(command, 40)}: {count:,} lines, "
                                                  f"{time.monotonic() - began:.0f}s (Ctrl+C stops)"),
-                lambda: screen.stop, output)
+                lambda: screen.stop or screen.closing, output)
         finally:
             screen.scanning = False
             screen.show_status("")
-        if ended.stopped:
+        if ended.survivor:
+            self.say(f"It could not be stopped and still runs as process {ended.survivor}. Commands under another "
+                     "user, such as with sudo, have to be stopped by that user.", "class:warn")
+        elif ended.stopped:
             self.say("Stopped.", "class:warn")
         elif ended.code:
             self.say(f"Exit code {ended.code}", "class:warn")
@@ -670,8 +708,9 @@ class Shell:
             self.say("No output.", "class:dim")
         if re.match(r"cd\b", command):
             self.say(f"The folder is still {shell.here()}. Use !cd on its own to change it.", "class:dim")
-        if not output.lines_of_log():
-            output.forget()
+        if output is None or not output.lines_of_log():
+            if output:
+                output.forget()
             return self.folded()
         return Menu("", [], [option("Add as logs", lambda: self.add_output(output)),
                              *(self.main_buttons() if self.case.loaded else self.home().buttons)])
@@ -684,14 +723,14 @@ class Shell:
             raise ValueError("Only the output of the latest command can be added. Run it again.")
         output.added = True
         if output.cut:
-            self.say(f"Only the first {shell.KEEP_BYTES // 1_000_000} MB of the output were kept.", "class:warn")
+            self.say(f"Only the first {output.size / 1e6:,.1f} MB of the output were kept.", "class:warn")
         return self.load(lambda: self.case.add([], [output.read]))
 
     def change_folder(self, folder: str) -> None:
         before = shell.here()
         os.chdir(folder)
         if before:
-            self.case.pin_paths(before)
+            self.case.pin_paths(Path(before))
             self._last_folder = before
         self.say(f"Now in {shell.here()}")
 
@@ -745,14 +784,18 @@ class ShellCompleter(Completer):
         text = document.text_before_cursor
         name, space, rest = text.partition(" ")
         shell = self.shell
-        if text.startswith("!"):
-            word = re.split(r"\s", text[1:])[-1]
+        if text.lstrip().startswith("!"):
+            text = text.lstrip()
+            start, word = last_word(text)
             found = []
-            if event.completion_requested and len(text) > 1 or looks_like_path(word) and len(word) > 1:
+            if event.completion_requested and len(text) > 1:
                 paths = self.folders if re.match(r"!\s*cd\b", text) else self.paths
-                found = list(paths.get_completions(Document(word), event))
+                for c in paths.get_completions(Document(word), event):
+                    path = quoted(word + c.text)
+                    if path:
+                        found.append(Completion(path, start_position=start - len(text), display=c.display))
             if event.completion_requested:  # commands used before, the latest first
-                known = {text, *(text + c.text for c in found)}
+                known = {text, *(text[:start] + c.text for c in found)}
                 earlier = dict.fromkeys(h for h in reversed(shell.screen.buffer.history.get_strings())
                                         if h.startswith(text) and h not in known)
                 for line in list(earlier)[:20]:
@@ -784,6 +827,41 @@ class ShellCompleter(Completer):
         word = text.lstrip("\"'")
         if event.completion_requested or len(word) > 1:
             yield from self.paths.get_completions(Document(word), event)
+
+
+def last_word(text: str) -> tuple[int, str]:
+    """Where the last word of a shell command starts, and what it means without its quotes."""
+    start, word, quote, escaped = 1, "", "", False
+    for i, char in enumerate(text[1:], 1):
+        if escaped:
+            word, escaped = word + char, False
+        elif char == "\\" and os.name != "nt" and quote != "'":
+            escaped = True
+        elif quote:
+            word, quote = (word, "") if char == quote else (word + char, quote)
+        elif char == '"' or char == "'" and os.name != "nt":
+            quote = char
+        elif char.isspace() or char in ";|&()<>":
+            start, word = i + 1, ""
+        else:
+            word += char
+    return start, word
+
+
+def quoted(path: str) -> str:
+    """A file name as one word of a shell command. Others may have chosen it, so nothing in it may
+    act as a command or an option. Returns '' for a name that cannot be written safely."""
+    if not path.isprintable():
+        return ""
+    if path.startswith("-"):
+        path = os.path.join(".", path)
+    if os.name == "nt":
+        if "%" in path or '"' in path or "!" in path:
+            return ""
+        return path if re.fullmatch(r"[\w.:\\/~+@-]+", path) else f'"{path}"'
+    if path.startswith("~/"):
+        return "~/" + (shlex.quote(path[2:]) if path[2:] else "")
+    return shlex.quote(path)
 
 
 def open_in_browser(path: Path) -> bool:

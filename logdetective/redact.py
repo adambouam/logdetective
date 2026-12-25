@@ -30,6 +30,10 @@ _SPOKEN = re.compile(r"\b(password|passphrase|passwd|secret|api key|token)(\s+(?
                      r"([^\s\"']+)", re.I)
 _BEARER = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}", re.I)
 _FLAG = re.compile(r"(--?(?:password|passwd|pass|token|secret|api-key)\s+)(\S+)", re.I)
+# Passwords in the arguments of common programs: curl -u me:x, mysql -px, sshpass -p x, redis-cli -a x.
+_LOGIN = re.compile(r"((?:^|\s)(?:-u|--user|--proxy-user)[\s=]{0,5}[\"']?[^\s:\"']{1,100}:)([^\s\"']+)")
+_ARGUMENT = re.compile(r"(\b(?:mysql\w{0,20}|mariadb[\w-]{0,20})\s(?:[^|;&\n]{0,300}?\s)?-p|\bsshpass\s+-p\s*"
+                       r"|\bredis-cli\s(?:[^|;&\n]{0,300}?\s)?-a\s+)(\S+)")
 # The password may itself contain "@" or "/", so it runs to the last "@" of the word. A plain
 # port number followed by a path is not a password. JSON may escape slashes as "\\/".
 _URL_LOGIN = re.compile(r"(:\\?/\\?/)[^\s/@:\"']{0,200}:"
@@ -47,7 +51,7 @@ _KNOWN = re.compile(
 _HINTS = ("pass", "pwd", "secret", "token", "key", "auth", "cookie", "credential", "session",
           "sig", "jwt", "csrf", "otp", "pin", "bearer", "basic", "://", ":\\/", "eyj", "akia",
           "asia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat", "glpat", "xox", "sk-",
-          "sk_", "pk-", "pk_", "rk-", "rk_", "aiza", "npm_", "ya29")
+          "sk_", "pk-", "pk_", "rk-", "rk_", "aiza", "npm_", "ya29", "-u", "mysql", "mariadb", "redis-cli")
 
 _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}(?:@|%40|\\u0040)[\w-]{1,63}(?:\.[\w-]{1,63}){1,8}")
 _IPV4 = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?!\d|\.\d)")
@@ -100,6 +104,7 @@ def redact_secrets(text: str) -> str:
         text = _XML.sub(rf"\1{SECRET}", text)
     text = _BEARER.sub(rf"\1 {SECRET}", text)
     text = _FLAG.sub(rf"\1{SECRET}", text)
+    text = _ARGUMENT.sub(rf"\1{SECRET}", _LOGIN.sub(rf"\1{SECRET}", text))
     return _SPOKEN.sub(rf"\1\2{SECRET}", text)
 
 
