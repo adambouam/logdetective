@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.buffer import Buffer
-from prompt_toolkit.filters import Condition
+from prompt_toolkit.filters import Always, Condition
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import (ConditionalContainer, Dimension, HSplit, Layout, UIContent,
@@ -59,6 +59,8 @@ PASTE = re.compile(r"\[Pasted (?:[\d,]+ lines|1 line) #(\d+)\]")
 MENU_ROWS = 10
 MAX_LINES = 20_000  # result lines kept for scrolling back
 WHEEL_ROWS = 3
+# An empty row above the input box, above the line and below it, in windows of at least so many rows.
+SPACES = ABOVE_BOX, ABOVE_LINE, BELOW_LINE = 20, 24, 28
 
 
 def _is_command(row: Line) -> bool:
@@ -164,8 +166,9 @@ class Menu:
         if self.options:
             self.selected = (self.selected + step) % len(self.options)
 
-    def render(self, width: int, rows: int, click) -> list[tuple]:
-        """Return prompt_toolkit fragments. `click(option)` makes a mouse handler."""
+    def render(self, width: int, rows: int, click, active: bool = True) -> list[tuple]:
+        """Return prompt_toolkit fragments. `click(option)` makes a mouse handler. Nothing is marked
+        as chosen unless `active`: while there is text in the input box, Enter is about that text."""
         out: list[tuple] = []
         if self.title:
             out.append(("class:strong", clean(self.title, width - 1) + "\n"))
@@ -175,7 +178,7 @@ class Menu:
         if top:
             out.append(("class:dim", f"  \u2191 {top} more\n"))
         for i in range(top, min(top + rows, len(self.items))):
-            chosen, handler = i == self.selected, click(self.items[i])
+            chosen, handler = active and i == self.selected, click(self.items[i])
             out.append(("class:accent", "\u276f " if chosen else "  ", handler))
             number = f"{i + 1}. "
             out.append(("class:dim", number, handler))
@@ -191,7 +194,7 @@ class Menu:
         if self.buttons:
             used = 0
             for i, button in enumerate(self.buttons, len(self.items)):
-                chosen = i == self.selected
+                chosen = active and i == self.selected
                 text = f"[{chr(0x276f) if chosen else ' '}{button.text} ]"
                 if used and used + len(text) + 2 > width:
                     out.append(("", "\n"))
@@ -200,7 +203,7 @@ class Menu:
                 out.append(("class:button.selected" if chosen else "class:button", text, click(button)))
                 used += len(text) + 2
             out.append(("", "\n"))
-        return out
+        return out if active else [("class:dim", *rest) for _, *rest in out]
 
 # ---------------------------------------------------------------- the window
 
@@ -438,6 +441,7 @@ class Screen:
                                  ("", "  " + clean(self.status, max(10, self.width - len(verb) - 7)))])
             return self.fit([("class:accent", "  " + clean(self.status, max(10, self.width - 3)))])
         left = ("Enter run  Tab complete  Esc leave" if self.in_shell_mode else
+                "Enter confirm  Tab complete  \u2191\u2193 history  Esc clear" if self.buffer.text else
                 "\u2191\u2193 choose  Enter confirm  Esc back  / commands  ! shell")
         right = clean(self.shell.summary, max(10, self.width - 4))
         root = "root \u00b7 " if self.root else ""
@@ -450,8 +454,11 @@ class Screen:
         return self.fit([("class:dim", "  " + left + gap), ("class:bad", root), ("class:dim", folder), ("", right)])
 
     def _menu(self) -> list:
-        rows = (self.output.get_size().rows - 9) // 2
-        return self.fit(self.shell.menu.render(self.width, rows, self._clickable)[:-1])  # no last newline
+        rows = (self.output.get_size().rows - 9 - sum(map(self._has_room, SPACES))) // 2
+        return self.fit(self.shell.menu.render(self.width, rows, self._clickable, not self.buffer.text)[:-1])
+
+    def _has_room(self, rows: int) -> bool:
+        return self.output.get_size().rows >= rows
 
     def _clickable(self, chosen: Option):
         def handler(event):
@@ -472,8 +479,9 @@ class Screen:
             # An earlier shell command may be long, and its end is what tells it from the next one.
             room = max(40, self.width - 18) if self.in_shell_mode else 40
             out.append(("class:accent" if i == at else "", f"  {clean(c.display_text, room):<26}"))
-            out.append(("class:dim", "  " + clean(c.display_meta_text, max(10, self.width - 32)) + "\n"))
-        return self.fit(out)
+            out.append(("class:dim", "  " + clean(c.display_meta_text, max(10, self.width - 32))))
+            out.append(("", "\n"))
+        return self.fit(out[:-1])
 
     # ------------------------------------------------------------ keys
 
@@ -614,14 +622,22 @@ class Screen:
         has_menu = Condition(lambda: bool(self.shell.menu.options) and not self.scanning)
         hint = AfterInput(lambda: [("class:dim", self.shell.input_hint() if self.buffer.text in ("", "!") else "")])
         entry = BufferControl(self.buffer, input_processors=[hint])
+
+        def space(rows, shown=Always()):
+            blank = FormattedTextControl(lambda: [("", " " * (self.width - 1), self.wheel)])
+            return ConditionalContainer(Window(blank, height=1), Condition(lambda: self._has_room(rows)) & shown)
+
         root = HSplit([
             Window(OutputPane(self), height=Dimension(min=1, weight=1)),
+            space(ABOVE_LINE),
             Window(FormattedTextControl(self._divider), height=1),
+            space(BELOW_LINE, has_menu | completing),
             # Suggestions take the menu's place, so the input box never moves.
             ConditionalContainer(Window(FormattedTextControl(self._completions), dont_extend_height=True),
                                  completing),
             ConditionalContainer(Window(FormattedTextControl(self._menu), dont_extend_height=True),
                                  has_menu & ~completing),
+            space(ABOVE_BOX),
             Window(FormattedTextControl(self._box_top), height=1, style=self._box_style),
             VSplit([side(), Window(FormattedTextControl([("class:accent", symbol(" \u276f "))]), width=3),
                     Window(entry, height=1), side()]),

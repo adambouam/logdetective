@@ -250,8 +250,7 @@ class State(SessionTest):
             with self.subTest(command):
                 chosen = []
                 self.play("\x1b[B", choice, command, ENTER, command, ENTER, ESC, choice, paths=self.demo_logs())
-                before, *_, folded, folded_again, unfolded = [
-                    text for at, text in enumerate(self.screens) if not at or text != self.screens[at - 1]]
+                before, _, _, folded, _, folded_again, unfolded = self.screens
                 self.assertIn(shown, before)
                 for text in (folded, folded_again):
                     self.assertNotIn(shown, text)
@@ -481,6 +480,26 @@ class FullWindow(SessionTest):
         self.assertIn("3 sources", self.screens[0].split("\n")[-1])
         self.assertIn("Show one level only", self.screens[2])
         self.assertIn("Nothing loaded", self.screens[-1].split("\n")[-1])
+
+    def test_nothing_is_marked_while_typing(self):
+        self.play("disk", ESC, "!", ESC, paths=self.demo_logs())
+        loaded, typed, cleared, shell, left = self.screens
+        for screen in (loaded, cleared, left):
+            self.assertIn("\u276f 1. ", screen)
+            self.assertIn("\u2191\u2193 choose", screen)
+        for screen in (typed, shell):
+            self.assertIn("  1. ", screen)  # still there to click
+            self.assertEqual(screen.split("\u2500\n", 1)[-1].count("\u276f"), 1)  # only the input box
+        self.assertIn("Enter confirm  Tab complete  \u2191\u2193 history  Esc clear", typed)
+
+    def test_there_is_space_around_the_choices(self):
+        logs = self.demo_logs()
+        for rows, spaces in ((40, (True, True, True)), (24, (True, False, True)), (18, (False, False, False))):
+            self.play("/help", ENTER, paths=logs, rows=rows)
+            screen = self.screens[-1].split("\n")
+            line = next(i for i, row in enumerate(screen) if row.startswith("\u2500\u2500"))
+            self.assertEqual(tuple(not screen[i].strip() for i in (line - 1, line + 1, self.bar(self.screens[-1]) - 2)),
+                             spaces, rows)
 
     def test_small_windows(self):
         logs = self.demo_logs()
