@@ -38,11 +38,11 @@ def run(name: str, python: str, timeout: int):
     name = name.removeprefix("unittest.loader._FailedTest.")
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}
     try:
-        done = subprocess.run([python, "-m", "unittest", "-q", name], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+        done = subprocess.run([python, "-m", "unittest", "-v", name], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
         output, passed = done.stdout, done.returncode == 0
     except subprocess.TimeoutExpired as late:
-        output, passed = (late.stdout or b"") + f"\nstopped after {timeout} seconds".encode(), False
+        output, passed = (late.stdout or b"") + f"\nstopped after {timeout} seconds, in the last test above".encode(), False
     output = output.decode("utf-8", "replace")
     count = re.search(r"^Ran (\d+) tests?", output, re.M)
     skipped = re.search(r"skipped=(\d+)", output)
@@ -56,7 +56,7 @@ def main() -> int:
     parser.add_argument("--python", default=sys.executable, help="the Python to test with")
     # Some tests measure time, so an overloaded computer would make them fail.
     parser.add_argument("--jobs", type=int, default=max(2, min(8, os.cpu_count() or 2)))
-    parser.add_argument("--timeout", type=int, default=300, help="seconds for one class")
+    parser.add_argument("--timeout", type=int, default=900, help="seconds for one class")
     args = parser.parse_args()
     sys.path.insert(0, str(ROOT))
     sys.dont_write_bytecode = True

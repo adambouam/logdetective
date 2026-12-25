@@ -143,9 +143,9 @@ class Hostile(Case):
                 "parentheses": stamp + "x (a.b" * (n // 6), "nested json": "[\n" + '{"a":' * (n // 5),
                 "quotes": 'time,message\n' + '"' * n}.items():
             with self.subTest(name):
-                began = time.monotonic()
+                began = time.process_time()
                 self.read(f"{text}\n{stamp}done\n")
-                self.assertLess(time.monotonic() - began, 3)
+                self.assertLess(time.process_time() - began, 3)
                 self.assertGreaterEqual(self.stats.entries, 1)
 
 

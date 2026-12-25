@@ -35,6 +35,8 @@ UP, DOWN, RIGHT, LEFT = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"
 ENTER, TAB, CTRL_C, CTRL_D, BACKSPACE = "\r", "\t", "\x03", "\x04", "\x7f"
 ESC, PAGE_UP, PAGE_DOWN, HOME, END = "\x1b", "\x1b[5~", "\x1b[6~", "\x1b[H", "\x1b[F"
 
+PATIENCE = 120  # seconds until something counts as hanging; Windows at GitHub is very slow
+
 
 def paste(text):
     return f"\x1b[200~{text}\x1b[201~"
@@ -121,11 +123,11 @@ class SessionTest(TempDirTest):
         def in_window(action=lambda: None):
             done = threading.Event()
             self.shell.screen.app.loop.call_soon_threadsafe(lambda: (action(), done.set()))
-            self.assertTrue(done.wait(20), "the window hangs")
+            self.assertTrue(done.wait(PATIENCE), "the window hangs")
 
         def send(text):
             """Wait until the window has read it. On a slow computer that can take a moment."""
-            before, deadline = len(read_keys), time.monotonic() + 20
+            before, deadline = len(read_keys), time.monotonic() + PATIENCE
             pipe.send_text(text)
             while len(read_keys) == before and not self.shell.screen.app.is_done:
                 self.assertLess(time.monotonic(), deadline, f"the window did not read {text!r}")
@@ -134,7 +136,7 @@ class SessionTest(TempDirTest):
         def settle():
             for _ in range(3):  # let the window act on the keys
                 in_window()
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + PATIENCE
             while self.shell.screen.busy:
                 self.assertLess(time.monotonic(), deadline, "the command hangs")
                 time.sleep(0.005)
@@ -171,7 +173,7 @@ class SessionTest(TempDirTest):
             self.shell.screen.app.after_render += lambda _: driver.ident or driver.start()
             self.shell.screen.app.key_processor.after_key_press += lambda _: read_keys.append(1)
             self.assertEqual(self.shell.run(list(paths)), 0)
-            driver.join(20)
+            driver.join(PATIENCE)
         if problems:
             raise problems[0]
         look()

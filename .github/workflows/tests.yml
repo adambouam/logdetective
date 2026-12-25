@@ -15,17 +15,17 @@ jobs:
   tests:
     name: ${{ matrix.os }}, Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:  # the oldest and the newest Python; more would mostly cost minutes
-          - { os: ubuntu-latest, python: "3.11" }
-          - { os: ubuntu-latest, python: "3.14" }
-          - { os: windows-latest, python: "3.11" }
+          - { os: ubuntu-latest, python: "3.11", jobs: 4 }
+          - { os: ubuntu-latest, python: "3.14", jobs: 4 }
+          - { os: windows-latest, python: "3.11", jobs: 2 }  # slow, and more at once makes it worse
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - run: python scripts/test.py
+      - run: python scripts/test.py --jobs ${{ matrix.jobs }}

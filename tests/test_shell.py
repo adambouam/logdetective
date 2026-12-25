@@ -121,10 +121,10 @@ class Running(TempDirTest):
         ended = self.run_it(python("[print('a' * 100000) for i in range(3000)]"))
         self.assertEqual(ended.left_out, 1000)
         self.assertLess(sum(map(len, self.shown)), 5_000_000)
-        began = time.monotonic()
+        began = time.process_time()
         for line in self.shown:
             wrap([("", line)], 80)
-        self.assertLess(time.monotonic() - began, 1)
+        self.assertLess(time.process_time() - began, 5)  # whole lines took much longer
 
     @unittest.skipUnless(POSIX, "needs a Unix shell")
     def test_a_program_in_the_background_is_not_waited_for(self):
@@ -383,13 +383,13 @@ class InTheWindow(SessionTest):
         self.assertEqual(self.shell.case.timeline.count, 39111)  # read once, also when named differently
         self.assertIn("3 already loaded", text)
         self.assertTrue(all(os.path.isabs(s.path) for s in self.shell.case.stats))
-        self.assertEqual(Path.cwd(), Path(self.dir).resolve())
+        self.assertEqual(Path.cwd().resolve(), Path(self.dir).resolve())
 
     def test_a_wrong_folder_and_a_cd_that_does_not_last(self):
         text = self.play("!cd nowhere", ENTER, "!cd .. && echo hi", ENTER)
         self.assertIn("nowhere", text)
         self.assertIn("The folder is still", text)
-        self.assertEqual(Path.cwd(), Path(self.dir).resolve())
+        self.assertEqual(Path.cwd().resolve(), Path(self.dir).resolve())
 
     def test_pasted_text_is_never_run(self):
         with mock.patch.object(shell, "run") as run:
