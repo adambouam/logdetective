@@ -2,7 +2,7 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
-## 1.6.0 (2026-12-25)
+## 1.6.0 (2026-12-26)
 
 - `/remote me@my-vm` works on another machine over SSH, with nothing installed there: `!` commands, `!cd`, paths and
   the journal are those of that machine until `/remote off`. A small satellite on the input box shows where you are.

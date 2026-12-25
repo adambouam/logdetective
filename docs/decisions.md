@@ -85,9 +85,9 @@ The model is Claude Code: full window, input box always at the bottom, buttons t
 
 - `KNOWN_LIMITS` in `tests/check_logs.py` lists formats that are not always analysed correctly.
 - With a rare random seed, a small false spike can appear.
-- Never tried for real: `!sudo ...`, and "Add as logs" with Docker. `/remote` was tried with a real SSH server on
-  the same computer, from Linux and Windows, and from Linux with Alpine and its busybox in a sandbox. Not yet tried:
-  a VM elsewhere, a Docker container, logging in as root, or a slow line.
+- Never tried for real: `!sudo ...`. `/remote` was tried with a real SSH server on the same computer, from Linux and
+  Windows, and from Linux with Alpine and its busybox in a sandbox and as root in a Docker container with Ubuntu.
+  Not yet tried: a VM elsewhere, or a slow line.
 
 ## Ideas, not decided
 
