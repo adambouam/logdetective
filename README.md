@@ -46,8 +46,8 @@ What probably caused spike 1?
 - **Text** that is not a path or a command searches the patterns. This is a text search, not an AI.
 - **Commands** start with `/`, and a unique beginning is enough: `/tr req-8f3a21bc`. `/help` lists
   them all. Useful ones: `/service payments`, `/level warn`, `/time 10:10-10:20`, `/reset`.
-- **Shell commands** start with `!`: `!ls -lh`, `!cd /var/log/shop`, `!grep -c refused *.log`. The status
-  line shows the current folder, and Ctrl+C stops a command. See below for what to know about them.
+- **Shell commands** start with `!`: `!ls -lh`, `!cd /var/log/shop`, `!grep -c refused *.log`. The input
+  box changes its color, the status line shows the current folder, and Ctrl+C stops a command. See below for what to know about them.
 - **More files** join the same timeline. `/new` starts over.
 - **Scrolling:** the mouse wheel, PgUp and PgDn, or Home and End. When more text follows below, the line
   above the choices says so; click it to jump to the end. The input box stays where it is, also during
@@ -66,6 +66,10 @@ About shell commands:
 - They get no keyboard: programs that fill the screen (`vim`, `top`) or ask for a password need a normal
   terminal. Of very long output, the first and the last 1,000 lines are shown.
 - Their output is shown as it is: secrets are not masked there.
+- When the output looks like a log, **Add as logs** puts all of it on the timeline, up to 200 MB:
+  `!docker logs -t shop`, `!ssh vm cat /var/log/app.log`, `!grep -A3 refused *.log`. Lines from a file that is
+  loaded already would count twice.
+- Tab completes file names and the `!` commands you used before in this session.
 
 `logdetective -i logs/` opens the session with files already loaded. Most follow-ups are instant.
 Tracing an ID reads the files again, because only counts and samples stay in memory.

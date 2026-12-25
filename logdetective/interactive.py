@@ -70,6 +70,7 @@ class Shell:
         self._copyable = ""
         self._last_folder = ""  # where '!cd -' goes
         self._root_allowed = False
+        self._output: shell.Kept | None = None  # of the last command, until the next one
         self._crash: BaseException | None = None
         self.screen = Screen(self, input, self.output, ShellCompleter(self), InMemoryHistory())
         self.commands = {c.name: c for c in (
@@ -646,13 +647,16 @@ class Shell:
 
     def run_shell(self, command: str) -> Menu | None:
         screen, began = self.screen, time.monotonic()
+        if self._output:
+            self._output.forget()
+        output = self._output = shell.Kept(command)
         screen.stop, screen.scanning = False, True
         try:
             ended = shell.run(
                 command, self.width, lambda lines: self.print([[("", line)] for line in lines]),
                 lambda count: screen.show_status(f"Running {clean(command, 40)}: {count:,} lines, "
                                                  f"{time.monotonic() - began:.0f}s (Ctrl+C stops)"),
-                lambda: screen.stop)
+                lambda: screen.stop, output)
         finally:
             screen.scanning = False
             screen.show_status("")
@@ -666,7 +670,22 @@ class Shell:
             self.say("No output.", "class:dim")
         if re.match(r"cd\b", command):
             self.say(f"The folder is still {shell.here()}. Use !cd on its own to change it.", "class:dim")
-        return self.folded()
+        if not output.lines_of_log():
+            output.forget()
+            return self.folded()
+        return Menu("", [], [option("Add as logs", lambda: self.add_output(output)),
+                             *(self.main_buttons() if self.case.loaded else self.home().buttons)])
+
+    def add_output(self, output: shell.Kept) -> Menu | None:
+        """Put the output of a command on the timeline, like a file."""
+        if output.read in self.case.sources:
+            raise ValueError("That output is on the timeline already.")
+        if output.forgotten:
+            raise ValueError("Only the output of the latest command can be added. Run it again.")
+        output.added = True
+        if output.cut:
+            self.say(f"Only the first {shell.KEEP_BYTES // 1_000_000} MB of the output were kept.", "class:warn")
+        return self.load(lambda: self.case.add([], [output.read]))
 
     def change_folder(self, folder: str) -> None:
         before = shell.here()
@@ -689,6 +708,8 @@ class Shell:
     # ------------------------------------------------------------ the input box
 
     def input_hint(self) -> str:
+        if self.screen.in_shell_mode:
+            return " Type a shell command, such as ls -lh or cd logs"
         return ("Type or paste a request ID" if self.waiting_for_id else
                 "Search, drop another file, or type /" if self.case.loaded else
                 "Drop a file, paste logs, search, or type /")
@@ -726,9 +747,17 @@ class ShellCompleter(Completer):
         shell = self.shell
         if text.startswith("!"):
             word = re.split(r"\s", text[1:])[-1]
-            if event.completion_requested or looks_like_path(word) and len(word) > 1:
+            found = []
+            if event.completion_requested and len(text) > 1 or looks_like_path(word) and len(word) > 1:
                 paths = self.folders if re.match(r"!\s*cd\b", text) else self.paths
-                yield from paths.get_completions(Document(word), event)
+                found = list(paths.get_completions(Document(word), event))
+            if event.completion_requested:  # commands used before, the latest first
+                known = {text, *(text + c.text for c in found)}
+                earlier = dict.fromkeys(h for h in reversed(shell.screen.buffer.history.get_strings())
+                                        if h.startswith(text) and h not in known)
+                for line in list(earlier)[:20]:
+                    yield Completion(line, start_position=-len(text), display_meta="used before")
+            yield from found
             return
         if text.startswith("/") and not space:
             for c in shell.commands.values():

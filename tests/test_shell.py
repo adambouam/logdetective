@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from logdetective import shell
+from logdetective.reader import LogReader
 from tests.helpers import TempDirTest
 from tests.test_interactive import ENTER, ESC, SessionTest, paste
 
@@ -88,6 +89,61 @@ class Folders(TempDirTest):
             self.assertFalse(shell.full_screen_program(command), command)
 
 
+LINES = [f"2026-03-10 09:{m:02}:00 INFO ping {m}" for m in range(30)] + [
+    f"2026-03-10 09:30:{s:02} ERROR disk full" for s in range(40)]
+
+
+class AsLogs(TempDirTest):
+    def kept(self, command, text):
+        kept = shell.Kept(command)
+        self.addCleanup(kept.forget)
+        kept.write(text.encode())
+        return kept
+
+    def test_what_looks_like_a_log(self):
+        for text in ("\n".join(LINES), "\x1b[31m2026-03-10 09:00:00\x1b[0m a\n2026-03-10 09:00:01 b",
+                     '{"time": "2026-03-10T09:00:00Z"}\n{"time": "2026-03-10T09:00:01Z"}',
+                     "app.log:7:2026-03-10 09:00:00 a\napp.log:9:2026-03-10 09:00:01 b"):
+            self.assertTrue(self.kept("x", text).lines_of_log(), text[:60])
+        for text in ("", ":\n::\n", "2026-03-10 09:00:00\n", "total 4\n" * 9 + "2026-03-10 09:00:00 a\n2026-03-10 09:00:01 b",
+                     "README.md\nsetup.py"):
+            self.assertFalse(self.kept("x", text).lines_of_log(), text[:60])
+
+    def test_the_service_comes_from_the_command(self):
+        for command, service in (("docker logs -t shop 2>&1", "shop"), ("kubectl logs deploy/shop --tail=5", "shop"),
+                                 ("tail -n 100 /srv/orders.log | grep x", "orders"), ("dmesg", "dmesg"),
+                                 ('grep -E "ERROR|WARN" jboss.log | head', "jboss"), ("ssh vm 'docker logs shop'", "shop"),
+                                 ("cat *.log", "cat"), ("", "")):
+            self.assertEqual(self.kept(command, "").service, service, command)
+
+    def test_it_can_be_read_again_and_is_limited(self):
+        with mock.patch.object(shell, "KEEP_BYTES", 100):
+            kept = self.kept("x", "\n".join(LINES))
+        self.assertTrue(kept.cut)
+        first, second = (len(list(kept.read(LogReader()))) for _ in range(2))
+        self.assertEqual(first, second)
+        self.assertLess(0, first)
+        self.assertLess(first, 10)
+
+    def test_long_output_is_read_from_the_start(self):
+        text = "".join(f"2026-03-10 09:{i // 60 % 60:02}:{i % 60:02} INFO step {i} {'x' * 90}\n" for i in range(3000))
+        kept = self.kept("x", text)
+        self.assertTrue(kept.lines_of_log())
+        for _ in range(2):
+            entries = list(kept.read(LogReader()))
+            self.assertEqual((len(entries), entries[0].message[:6]), (3000, "step 0"))
+
+    def test_lines_found_by_grep(self):
+        text = ("logs/orders.log:12:2026-03-10 09:00:00 ERROR one\nlogs/orders.log-13-\tat a.b.C(D.java:1)\n--\n"
+                "pay.log:2026-03-10 09:00:01 WARN two\n14:2026-03-10 09:00:02 INFO three\n")
+        reader = LogReader()
+        entries = list(self.kept("grep -n", text).read(reader))
+        self.assertEqual((reader.stats[0].assumed_zone, reader.stats[0].skipped), (3, 0))
+        self.assertEqual([(e.service, e.level, e.message.split("\n")[0]) for e in entries],
+                         [("orders", "ERROR", "one"), ("pay", "WARN", "two"), ("grep", "INFO", "three")])
+        self.assertEqual({e.ts // 60 for e in entries}, {entries[0].ts // 60})  # the date is not cut
+
+
 class InTheWindow(SessionTest):
     def setUp(self):
         super().setUp()
@@ -100,6 +156,56 @@ class InTheWindow(SessionTest):
         self.assertIn("hello from outside", text)
         self.assertEqual(self.copied, ["hello from outside"])
         self.assertNotIn("What probably caused", self.screens[-1])  # folded, like after /files
+
+    def log_command(self):
+        (self.dir / "print.py").write_text(f"print({chr(10).join(LINES)!r})")
+        return f'!"{sys.executable}" print.py shop'
+
+    def test_output_becomes_part_of_the_timeline(self):
+        text = self.play(self.log_command(), ENTER, ENTER, "/files", ENTER, "/reload", ENTER, "disk", ENTER)
+        self.assertIn("[\u276fAdd as logs ]", self.screens[2])
+        self.assertIn("70 entries", text)
+        self.assertEqual(self.shell.case.timeline.count, 70)  # also after /reload
+        self.assertEqual({p.service for p in self.shell.case.timeline.patterns.values()}, {"shop"})
+        self.assertIn("print.py shop", self.shell.case.stats[0].path)
+
+    def test_output_is_added_once_and_only_while_it_is_the_latest(self):
+        command = self.log_command()
+        text = self.play(command, ENTER, ENTER)
+        self.assertEqual(self.shell.case.timeline.count, 70)
+        first = shell.Kept("x")
+        first.forget()
+        with self.assertRaisesRegex(ValueError, "Run it again"):
+            self.shell.add_output(first)
+        with self.assertRaisesRegex(ValueError, "already"):
+            self.shell.add_output(self.shell._output)
+        self.assertIn("70 entries", text)
+
+    def test_other_output_is_not_offered(self):
+        self.assertNotIn("Add as logs", self.play("!" + python("print('just text')"), ENTER))
+
+    def test_a_secret_in_the_command_is_masked_in_the_case_file(self):
+        self.play(self.log_command() + " password=hunter2secret", ENTER, ENTER, "/case", ENTER)
+        files = [p.read_text(encoding="utf-8") for p in self.dir.glob("*.md")]
+        self.assertTrue(files)
+        self.assertNotIn("hunter2secret", "".join(files))
+        self.assertNotIn("hunter2secret", self.screens[-1].split("Add as logs")[-1])
+
+    def test_the_box_shows_the_shell_mode(self):
+        self.play("!", "ls", ESC)
+        before, empty, typed, left = self.screens[:4]
+        self.assertNotIn("\u2500 shell \u2500", before + left)
+        self.assertIn("\u256d\u2500 shell \u2500", empty)
+        self.assertIn("Type a shell command", empty)
+        self.assertIn("Enter run  Tab complete  Esc leave", typed)
+
+    def test_tab_completes_earlier_commands(self):
+        first, second = (f"!echo {'long ' * 8}{word}" for word in ("one", "two"))
+        self.play(first, ENTER, second, ENTER, "disk", ENTER, "!ec", "\t", "\t", ENTER, ENTER)
+        rows = [row for row in self.screens[8].split("\n") if "used before" in row]
+        self.assertEqual([row.split()[-3] for row in rows], ["two", "one"])  # the latest first, uncut
+        self.assertEqual(self.screens[10].count("long two"), 3)  # the first Enter only accepts it
+        self.assertEqual(self.results.count("long two"), 4)  # the second one runs it
 
     def test_a_failure_and_silence_are_mentioned(self):
         text = self.play("!" + python("raise SystemExit(7)"), ENTER, "!" + python("pass"), ENTER, "!", ENTER, "!vim x", ENTER)

@@ -150,7 +150,7 @@ class SessionTest(TempDirTest):
                         if self.shell.screen.app.is_done or not self.shell.screen.app.is_running:
                             return
                     settle()
-                pipe.send_text(BACKSPACE * 50 + CTRL_D)
+                pipe.send_text(BACKSPACE * 500 + CTRL_D)
             except BaseException as exc:
                 problems.append(exc)
                 self.shell.screen.close()

@@ -43,7 +43,7 @@ from logdetective.shell import is_root
 STYLE = Style.from_dict({
     "strong": "bold", "dim": "ansibrightblack", "good": "ansigreen", "warn": "ansiyellow",
     "bad": "ansired", "code": "ansicyan", "quote": "ansibrightblack", "accent": "ansicyan bold",
-    "border": "ansibrightblack", "selected": "bold", "button": "", "button.selected": "reverse bold",
+    "border": "ansibrightblack", "shell": "ansimagenta bold", "selected": "bold", "button": "", "button.selected": "reverse bold",
     # Both colors are set, so the band is readable whatever the terminal's own background is.
     "command": "bg:#303030 #ffffff bold", "command.mark": "#5fd7d7",
     "bark": "#005fd7", "cut": "#0087d7", "leaf": "#00af00", "lens": "#5fafff", "face": "bold",
@@ -385,6 +385,18 @@ class Screen:
             return NotImplemented
         return None
 
+    @property
+    def in_shell_mode(self) -> bool:
+        return self.buffer.text.startswith("!")
+
+    def _box_style(self) -> str:
+        """The input box changes its color when Enter would run a shell command, to red for root."""
+        return "class:border" if not self.in_shell_mode else "class:bad" if self.root else "class:shell"
+
+    def _box_top(self) -> list:
+        title = "\u2500 shell " if self.in_shell_mode and self.width > 14 else ""
+        return self.fit([("", "\u256d" + title + "\u2500" * max(0, self.width - 2 - len(title)) + "\u256e")])
+
     def _divider(self) -> list:
         """A plain line. It only says when more follows below: long results open at their first
         line, so that is easy to miss. A click on it goes to the end."""
@@ -411,14 +423,15 @@ class Screen:
                 return self.fit([("", "  "), *shown,
                                  ("", "  " + clean(self.status, max(10, self.width - len(verb) - 7)))])
             return self.fit([("class:accent", "  " + clean(self.status, max(10, self.width - 3)))])
-        left = "\u2191\u2193 choose  Enter confirm  Esc back  / commands  ! shell"
+        left = ("Enter run  Tab complete  Esc leave" if self.in_shell_mode else
+                "\u2191\u2193 choose  Enter confirm  Esc back  / commands  ! shell")
         right = clean(self.shell.summary, max(10, self.width - 4))
         root = "root \u00b7 " if self.root else ""
         folder = clean(self.shell.folder_name()) + " \u00b7 "
         if self.width - len(left) - len(root + folder + right) < 6:
             folder = ""  # the first to go in a narrow window
         space = self.width - len(root + right) - 6
-        left = left if len(left) <= space else "/ commands" if space >= 10 else ""
+        left = left if len(left) <= space else "/ commands" if space >= 10 and not self.in_shell_mode else ""
         gap = " " * max(2, self.width - len(left) - len(root + folder + right) - 4)
         return self.fit([("class:dim", "  " + left + gap), ("class:bad", root), ("class:dim", folder), ("", right)])
 
@@ -442,8 +455,10 @@ class Screen:
         top = max(0, min((at or 0) - 4, len(state.completions) - 8))
         out = []
         for i, c in enumerate(state.completions[top:top + 8], top):
-            out.append(("class:accent" if i == at else "", f"  {clean(c.display_text, 40):<26}"))
-            out.append(("class:dim", clean(c.display_meta_text, max(10, self.width - 30)) + "\n"))
+            # An earlier shell command may be long, and its end is what tells it from the next one.
+            room = max(40, self.width - 18) if self.in_shell_mode else 40
+            out.append(("class:accent" if i == at else "", f"  {clean(c.display_text, room):<26}"))
+            out.append(("class:dim", "  " + clean(c.display_meta_text, max(10, self.width - 32)) + "\n"))
         return self.fit(out)
 
     # ------------------------------------------------------------ keys
@@ -476,7 +491,7 @@ class Screen:
         buffer, menu = self.buffer, self.shell.menu
         completion = buffer.complete_state and buffer.complete_state.current_completion
         if completion:
-            command = self.shell.commands.get(buffer.text.strip()[1:])
+            command = None if self.in_shell_mode else self.shell.commands.get(buffer.text.strip()[1:])
             if command is None or command.argument.isupper() and command.argument[0] != "[":
                 # A path or a command that needs more: accept it and keep typing.
                 buffer.complete_state = None
@@ -568,16 +583,16 @@ class Screen:
         def symbol(char):
             return char.translate(ASCII) if self.plain else char
 
-        def border(left, right):
-            return VSplit([Window(width=1, char=symbol(left)), Window(char=symbol("\u2500")),
-                           Window(width=1, char=symbol(right))], height=1, style="class:border")
+        def bottom():
+            return VSplit([Window(width=1, char=symbol("\u2570")), Window(char=symbol("\u2500")),
+                           Window(width=1, char=symbol("\u256f"))], height=1, style=self._box_style)
 
         def side():
-            return Window(width=1, char=symbol("\u2502"), style="class:border")
+            return Window(width=1, char=symbol("\u2502"), style=self._box_style)
 
         completing = Condition(self._is_completing)
         has_menu = Condition(lambda: bool(self.shell.menu.options) and not self.scanning)
-        hint = AfterInput(lambda: [("class:dim", "" if self.buffer.text else self.shell.input_hint())])
+        hint = AfterInput(lambda: [("class:dim", self.shell.input_hint() if self.buffer.text in ("", "!") else "")])
         entry = BufferControl(self.buffer, input_processors=[hint])
         root = HSplit([
             Window(OutputPane(self), height=Dimension(min=1, weight=1)),
@@ -587,10 +602,10 @@ class Screen:
                                  completing),
             ConditionalContainer(Window(FormattedTextControl(self._menu), dont_extend_height=True),
                                  has_menu & ~completing),
-            border("\u256d", "\u256e"),
+            Window(FormattedTextControl(self._box_top), height=1, style=self._box_style),
             VSplit([side(), Window(FormattedTextControl([("class:accent", symbol(" \u276f "))]), width=3),
                     Window(entry, height=1), side()]),
-            border("\u2570", "\u256f"),
+            bottom(),
             Window(FormattedTextControl(self._status_line), height=1),
         ])
         app: Application = Application(

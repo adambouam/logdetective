@@ -13,17 +13,22 @@ import re
 import shlex
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
 
+from logdetective.reader import _GENERIC_STEMS, _GREP, service_from_path
 from logdetective.report import _CONTROL
+from logdetective.session import is_log_line
+from logdetective.timestamps import TimeParser
 
 HEAD = 1000  # lines shown at once; of longer output, the last lines follow at the end
 TAIL = 1000
 MAX_LINE = 5000  # characters shown of one line
 MAX_OPEN_LINE = 200_000  # bytes without a line end
+KEEP_BYTES = 200_000_000  # of one command's output, in case it is added as logs
 WINDOWS = os.name == "nt"
 
 # These draw on the whole screen or wait for keys.
@@ -94,16 +99,79 @@ def cd_target(command: str, before: str) -> str:
     return folder
 
 
+class Kept:
+    """The complete output of a command, in a nameless temporary file that vanishes with it."""
+
+    def __init__(self, command: str):
+        self.command = command
+        self.added = self.forgotten = self.cut = False
+        self._file = tempfile.TemporaryFile(buffering=0)  # its position is shared with read()
+        self._size = 0
+
+    def write(self, data: bytes) -> None:
+        if self.cut:
+            return
+        room = KEEP_BYTES - self._size
+        try:
+            written = self._file.write(data[:room]) or 0
+        except OSError:  # the disk is full; the output is still shown
+            written = 0
+        self._size += written
+        self.cut = written < len(data)
+
+    def forget(self) -> None:
+        if not self.added and not self.forgotten:
+            self.forgotten = True
+            self._file.close()
+
+    def __del__(self):
+        self._file.close()
+
+    def lines_of_log(self) -> bool:
+        """Does it look like a log, rather than a list that happens to contain a date?"""
+        self._file.seek(0)
+        text = _CODES.sub("", self._file.read(65536).decode("utf-8", "replace"))
+        lines = [line for line in text.splitlines() if line.strip()][:200]
+        parser = TimeParser()
+        hits = [is_log_line(line, parser) or is_log_line(_GREP.sub("", line, count=1), parser) for line in lines]
+        return sum(hits) >= 2 and (hits[0] or sum(hits) * 4 >= len(hits))
+
+    def read(self, reader):
+        """The entries in it. May be called again, for tracing and /reload."""
+        self._file.seek(0)
+        with open(os.dup(self._file.fileno()), "rb") as again:
+            yield from reader.read_stream(again, f"!{self.command}", self.service)
+
+    @property
+    def service(self) -> str:
+        """What the command is about: 'docker logs -t shop' -> shop."""
+        words = []
+        parts = shlex.shlex(self.command, posix=not WINDOWS, punctuation_chars=True)
+        parts.whitespace_split, parts.commenters = True, ""
+        try:
+            for word in parts:
+                if not word.strip("();<>|&"):  # only the first command, without its redirections
+                    break
+                words.append(word.strip("\"'"))
+        except ValueError:  # an open quote
+            pass
+        names = [w for w in words[1:] if w.strip() and not re.match(r"[-\d+]|\w+=", w)]
+        name = service_from_path(names[-1].split()[-1]) if names else ""
+        return name if name and name.lower() not in _GENERIC_STEMS | {"*"} else words[0] if words else ""
+
+
 class _Output:
     """Shows the first lines at once and keeps the last ones, so endless output needs little memory."""
 
-    def __init__(self, show):
-        self.show = show
+    def __init__(self, show, kept: Kept | None):
+        self.show, self.kept = show, kept
         self.count = 0
         self._open = b""
         self._tail: deque[bytes] = deque(maxlen=TAIL)
 
     def feed(self, data: bytes) -> None:
+        if self.kept:
+            self.kept.write(data)
         *lines, self._open = (self._open + data).split(b"\n")
         if len(self._open) > MAX_OPEN_LINE:
             lines.append(self._open)
@@ -174,9 +242,9 @@ def _stop(process: subprocess.Popen) -> None:
             return
 
 
-def run(command: str, width: int, show, progress, stopped) -> Ended:
+def run(command: str, width: int, show, progress, stopped, kept: Kept | None = None) -> Ended:
     """Run a command and hand over its output: `show(lines)` as it comes, `progress(count)` now and
-    then. It ends early once `stopped()` is true."""
+    then. It ends early once `stopped()` is true. `kept` gets a copy of all output."""
     process = _start(command, width)
     chunks: queue.Queue[bytes] = queue.Queue(maxsize=32)  # full while we are busy, so it has to wait
     finished = threading.Event()
@@ -199,7 +267,7 @@ def run(command: str, width: int, show, progress, stopped) -> Ended:
                 return
 
     threading.Thread(target=pump, daemon=True).start()
-    output, ended, quiet, reported = _Output(show), False, 0, 0.0
+    output, ended, quiet, reported = _Output(show, kept), False, 0, 0.0
     try:
         while not stopped():
             if time.monotonic() - reported > 0.1:

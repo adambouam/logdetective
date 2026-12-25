@@ -484,9 +484,8 @@ def looks_like_path(text: str) -> bool:
 def looks_like_log(text: str) -> bool:
     """True when a line starts like a log entry."""
     parser = TimeParser()
-    for line in text.splitlines()[:50]:
-        if line.startswith("{") and line.rstrip().endswith("}") and '"' in line:
-            return True
-        if parser.find(line):
-            return True
-    return False
+    return any(is_log_line(line, parser) for line in text.splitlines()[:50])
+
+
+def is_log_line(line: str, parser: TimeParser) -> bool:
+    return line.startswith("{") and line.rstrip().endswith("}") and '"' in line or parser.find(line) is not None
