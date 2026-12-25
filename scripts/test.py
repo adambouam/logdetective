@@ -60,6 +60,8 @@ def main() -> int:
     args = parser.parse_args()
     sys.path.insert(0, str(ROOT))
     sys.dont_write_bytecode = True
+    if hasattr(sys.stdout, "reconfigure"):  # a failure may show the window's lines and boxes
+        sys.stdout.reconfigure(encoding="utf-8" if not sys.stdout.isatty() else None, errors="replace")
     names = [n for n in test_classes() if not args.words or any(w.lower() in n.lower() for w in args.words)]
     if not names:
         print("No test class has such a name.")

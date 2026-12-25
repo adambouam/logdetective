@@ -110,7 +110,7 @@ class SessionTest(TempDirTest):
         output = Vt100_Output(stream, lambda: Size(rows=rows, columns=columns), term="xterm",
                               enable_cpr=False, default_color_depth=colors)
         self.terminal, self.screens, self.copied = Terminal(rows, columns), [], []
-        problems, read = [], 0
+        problems, read, read_keys = [], 0, []
 
         def look():
             nonlocal read
@@ -123,8 +123,16 @@ class SessionTest(TempDirTest):
             self.shell.screen.app.loop.call_soon_threadsafe(lambda: (action(), done.set()))
             self.assertTrue(done.wait(20), "the window hangs")
 
+        def send(text):
+            """Wait until the window has read it. On a slow computer that can take a moment."""
+            before, deadline = len(read_keys), time.monotonic() + 20
+            pipe.send_text(text)
+            while len(read_keys) == before and not self.shell.screen.app.is_done:
+                self.assertLess(time.monotonic(), deadline, f"the window did not read {text!r}")
+                time.sleep(0.001)
+
         def settle():
-            for _ in range(3):  # let the window read the keys
+            for _ in range(3):  # let the window act on the keys
                 in_window()
             deadline = time.monotonic() + 30
             while self.shell.screen.busy:
@@ -142,7 +150,7 @@ class SessionTest(TempDirTest):
                     if callable(key):
                         key()
                         continue
-                    pipe.send_text(key)
+                    send(key)
                     if key == ESC:
                         time.sleep(0.2)
                     if key in (CTRL_C, CTRL_D) or key == ENTER and "/exit" in keys[-2:]:
@@ -161,6 +169,7 @@ class SessionTest(TempDirTest):
                                copy_text=lambda text: self.copied.append(text) or True)
             driver = threading.Thread(target=press_keys, daemon=True)
             self.shell.screen.app.after_render += lambda _: driver.ident or driver.start()
+            self.shell.screen.app.key_processor.after_key_press += lambda _: read_keys.append(1)
             self.assertEqual(self.shell.run(list(paths)), 0)
             driver.join(20)
         if problems:
@@ -405,8 +414,10 @@ class Playful(SessionTest):
         self.assertLessEqual(max(map(len, [*fun.READING, fun.RANKING, fun.TRACING])), 26)
 
     def faces(self, **options):
-        with mock.patch.object(fun, "MOVES", {"smile": [fun.Look(0.6), fun.Look(0.6, *(l.cells for l in MOVES["smile"]))]}):
-            self.play("a", lambda: time.sleep(0.7), "b", lambda: time.sleep(0.8), "c", **options)
+        def after(seconds):  # set the clock instead of waiting, so that a slow computer sees the same
+            return lambda: setattr(self.shell.screen, "_opened", time.monotonic() - seconds)
+        with mock.patch.object(fun, "MOVES", {"smile": [fun.Look(60), fun.Look(60, *(l.cells for l in MOVES["smile"]))]}):
+            self.play("a", after(90), "b", after(150), lambda: time.sleep(0.5), "c", **options)
         return [s.split("\n")[2][:16] for s in self.screens[1:4]]
 
     def test_it_smiles_once_and_rests(self):
