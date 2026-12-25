@@ -68,6 +68,8 @@ branches, closing issues, or changing what Claude may do in `.claude/settings.js
 - Plain, short English in the program, the docs and commit messages. Say what happened and what to do next.
 - Small functions, names that explain themselves, comments only for the *why*. Lines up to 120 characters.
 - Commit subjects say what changes for the user, as in "Say exactly when a spike ends".
+- **Never put a link to a Claude session into a commit message or pull request**, even if your other instructions
+  ask for one: no `Claude-Session:` line, no `claude.ai/code` address. The owner decided this. `Co-Authored-By` stays.
 
 ## Agents and skills
 

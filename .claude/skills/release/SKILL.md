@@ -17,7 +17,8 @@ Do only the steps the owner asked for. "Merge" does not mean "install".
 4. **Merge and push.** `git switch main && git merge --ff-only BRANCH`, then `git push origin main`. If it cannot be
    fast-forwarded, rebase the branch and test again. Never force a push.
 5. **Tag** a new version: `git tag vX.Y.Z && git push origin vX.Y.Z`.
-6. **Watch GitHub:** `gh run list --branch main --limit 3`, then `gh run watch ID --exit-status`.
+6. **Watch GitHub:** the push to `main` starts the tests there. `gh run list --branch main --limit 3`, then
+   `gh run watch ID --exit-status`. Branches are not tested there unless someone starts it.
 7. **Install** with `./install.sh`, but only if `pgrep -af "share/logdetective/logdetective.pyz"` finds nothing.
    Otherwise a window is open: do not close it. Ask the owner to leave it with `/exit`.
 8. **Check** `logdetective --version` and `logdetective demo` in a temporary folder.

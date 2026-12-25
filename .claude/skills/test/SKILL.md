@@ -28,7 +28,8 @@ python3 -m tests.check_logs --seed 7             # all formats with other random
 ```
 
 Do not run several of these full runs at the same time: some tests measure time. GitHub runs the suite too, on
-Linux and Windows, after every push (`.github/workflows/tests.yml`).
+Linux and Windows, but only when something is merged into `main` (`.github/workflows/tests.yml`). To start it by hand
+for another branch that is pushed: `gh workflow run tests.yml --ref BRANCH`, or the button "Run workflow" on GitHub.
 
 If a test fails, read its whole output, then run its class alone. Repair the code. Change a test only when the
 owner changed what is expected. Say what was not run.

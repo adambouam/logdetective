@@ -2,7 +2,8 @@ name: Tests
 
 on:
   push:
-  workflow_dispatch:
+    branches: [main]  # when something is merged
+  workflow_dispatch:  # the button "Run workflow", for any branch
 
 permissions:
   contents: read
