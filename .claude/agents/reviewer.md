@@ -1,6 +1,6 @@
 ---
 name: reviewer
-description: Reviews a change to logdetective for bugs, broken project rules and missing tests, without changing any file. Use after every feature, again after each round of corrections, and before a release.
+description: Reviews a change to logdetective for bugs, broken project rules and missing tests, without changing any file. Use before a release, and again after each round of corrections.
 tools: Read, Grep, Glob, Bash
 model: opus
 color: purple
