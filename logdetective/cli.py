@@ -272,7 +272,7 @@ def _investigate(reader, entries, lookback, hide_secrets, html, ai, again=None):
     text = ai and _for_ai(timeline, analysis, reader.stats, lookback, again)
     if ai == "-":
         if not sys.stdout.isatty() and hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(encoding="utf-8")  # a file or clip.exe, not Windows' old code page
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # a file or clip.exe, not an old code page
         print(text, end="")
         return timeline, analysis, 0
     width = shutil.get_terminal_size((100, 24)).columns

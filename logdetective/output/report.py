@@ -13,10 +13,9 @@ from logdetective.finding.analysis import Analysis, duration
 from logdetective.finding.timeline import Timeline, rebucket
 from logdetective.reading.reader import ERROR_LEVELS, LEVELS, OUTPUT_MARKER, FileStats
 from logdetective.reading.timestamps import format_utc
-from logdetective.redact import redact
+from logdetective.redact import _CONTROL, clean, redact  # noqa: F401 (clean and _CONTROL are used from here)
 
 MAX_HTML_PATTERNS = 1000
-_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
 
 class OutputError(Exception):
@@ -164,12 +163,6 @@ def html_report(timeline: Timeline, analysis: Analysis, stats: list[FileStats],
 
 
 # ---------------------------------------------------------------- terminal
-
-def clean(text: str, limit: int = 0) -> str:
-    """Make log text safe for a terminal: no escape codes, one line."""
-    text = " ".join(_CONTROL.sub("", text).split())
-    return text[:limit - 3] + "..." if limit and len(text) > limit else text
-
 
 def terminal_summary(timeline: Timeline, analysis: Analysis, stats: list[FileStats],
                      width: int = 100) -> str:

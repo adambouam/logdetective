@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from logdetective.finding.analysis import Spike
 from logdetective.finding.trace import find_ids, mentions
 from logdetective.reading.reader import ERROR_LEVELS, Entry
-from logdetective.redact import cut, redact
+from logdetective.redact import clean_and_mask, redact
 
 EXTRA_LINES = 4  # of a stack trace; the top says the most
 MESSAGE_CHARS, EXTRA_CHARS, KEY_CHARS = 1000, 500, 500  # kept of each line: far more than is shown
@@ -89,11 +89,12 @@ class _Distinct:
 
 
 def _trimmed(entry: Entry) -> Entry:
-    """A copy small enough to keep many of. cut() leaves no half secret that masking would miss."""
-    message = cut(entry.message, MESSAGE_CHARS)
-    extra = [cut(line, EXTRA_CHARS) for line in entry.extra[:EXTRA_LINES]]
-    dropped = entry.extra_dropped + max(0, len(entry.extra) - EXTRA_LINES)
-    return replace(entry, message=message, raw=message, extra=extra, extra_dropped=dropped)
+    """A copy small enough to keep many of: cleaned and masked first, as it will be shown, so that cutting it
+    cannot cut a secret in half. The text for an AI is always masked. `raw` is not kept."""
+    message, *extra = clean_and_mask([entry.message, *entry.extra])
+    extra = [line[:EXTRA_CHARS] for line in extra if line]
+    dropped = entry.extra_dropped + max(0, len(extra) - EXTRA_LINES)
+    return replace(entry, message=message[:MESSAGE_CHARS], raw="", extra=extra[:EXTRA_LINES], extra_dropped=dropped)
 
 
 class _Collector:

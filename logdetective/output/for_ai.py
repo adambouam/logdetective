@@ -18,7 +18,7 @@ from logdetective.finding.timeline import Timeline
 from logdetective.output.report import _code, _plain, clean, count_errors, file_remarks, zone_note
 from logdetective.reading.reader import OUTPUT_MARKER, Entry, FileStats
 from logdetective.reading.timestamps import format_utc
-from logdetective.redact import redact
+from logdetective.redact import clean_and_mask, redact
 
 MAX_CHARS = 30_000  # about 8,000 tokens: fits any chat, and most terminals' clipboard
 MAX_SPIKES = 3
@@ -60,7 +60,7 @@ def for_ai(timeline: Timeline, analysis: Analysis, stats: list[FileStats],
     """The whole text, at most MAX_CHARS long. `evidence` is None when the logs could not be read again.
     With less room there are fewer lines in each section; the overview, the files and the ranking always stay."""
     head = _head(timeline, analysis, stats, note)
-    tail = _tail(analysis, stats)
+    tail = _tail(analysis, stats, timeline.hide_secrets)
     room = MAX_CHARS - len(head) - len(tail)
     body = ""
     for detail in DETAILS:
@@ -105,9 +105,10 @@ def _head(timeline: Timeline, analysis: Analysis, stats: list[FileStats], note: 
 
 def _body(timeline: Timeline, analysis: Analysis, evidence: list[SpikeEvidence] | None, detail: Detail) -> str:
     out: list[str] = []
+    period = (min(p.first for p in timeline.patterns.values()), max(p.last for p in timeline.patterns.values()))
     for number, spike in enumerate(analysis.spikes[:MAX_SPIKES], 1):
         found = evidence[number - 1] if evidence and number <= len(evidence) else None
-        out += _spike(number, spike, found, detail)
+        out += _spike(number, spike, found, detail, period)
     if len(analysis.spikes) > MAX_SPIKES:
         out += ["", f"{len(analysis.spikes) - MAX_SPIKES} smaller spikes are left out."]
     if not analysis.spikes:
@@ -115,15 +116,16 @@ def _body(timeline: Timeline, analysis: Analysis, evidence: list[SpikeEvidence] 
     return "\n".join(out) + "\n"
 
 
-def _tail(analysis: Analysis, stats: list[FileStats]) -> str:
+def _tail(analysis: Analysis, stats: list[FileStats], masked: bool) -> str:
     out = ["", "## Files", ""]
     for s in stats[:20]:
         remarks = file_remarks(s)
-        out.append(f"- {_code(s.path)}: {s.entries:,} entries" + (f" ({_plain(remarks)})" if remarks else ""))
+        remarks = f" ({_plain(clean(remarks, 300))})" if remarks else ""
+        out.append(f"- {_code(s.path)}: {s.entries:,} entries{remarks}")
     if len(stats) > 20:
         out.append(f"- ... and {len(stats) - 20} more files")
     if analysis.spikes:
-        out += _hints(analysis.spikes[:MAX_SPIKES])
+        out += _hints(analysis.spikes[:MAX_SPIKES], masked)
     return "\n".join(out) + "\n"
 
 
@@ -134,7 +136,8 @@ def _services(timeline: Timeline) -> list[str]:
     return [name for name, _ in counts.most_common()]
 
 
-def _spike(number: int, spike: Spike, found: SpikeEvidence | None, detail: Detail) -> list[str]:
+def _spike(number: int, spike: Spike, found: SpikeEvidence | None, detail: Detail,
+           period: tuple[float, float]) -> list[str]:
     day = spike.onset
     out = ["", f"## Spike {number}: errors rose at {format_utc(spike.onset)} UTC", "",
            f"- Lasted: {duration(spike.end - spike.onset)}, until {_clock(spike.end, day)}",
@@ -144,7 +147,7 @@ def _spike(number: int, spike: Spike, found: SpikeEvidence | None, detail: Detai
             f"{_code(name, 60)} at {_clock(at, day, True)} ({n:,} errors)" for name, at, n in spike.services[:8])
             + ". The clocks of different machines may differ by more than these gaps.")
     if found:
-        out += _minutes(found)
+        out += _minutes(found, period)
     out += ["", "### Most frequent errors in the spike", ""]
     out += [f"- {n:,} x {_code(p.service, 60)} {_code(p.template)}" for p, n in spike.top_errors[:8]]
     out += _new_messages(spike, detail)
@@ -187,7 +190,7 @@ def _new_messages(spike: Spike, detail: Detail) -> list[str]:
     return out
 
 
-def _minutes(found: SpikeEvidence) -> list[str]:
+def _minutes(found: SpikeEvidence, period: tuple[float, float]) -> list[str]:
     """Counts per minute. Minutes without a line count as 0, but only between the first and last line read:
     before and after that there were no logs, not silence."""
     if not found.minutes:
@@ -199,7 +202,7 @@ def _minutes(found: SpikeEvidence) -> list[str]:
     head = ["Minute (UTC)", "Entries", "Errors", "Error share", *(f"Errors of {_plain(name)}" for name in top)]
     out = ["", "### Counts per minute, also after the end", "", "| " + " | ".join(head) + " |",
            "|" + "---|" * len(head)]
-    seen_from, seen_until = min(found.minutes), max(found.minutes)
+    seen_from, seen_until = int(period[0] // 60), int(period[1] // 60)
     rows = sorted({m for first, last in found.ranges for m in range(max(first, seen_from), min(last, seen_until) + 1)})
     empty: Counter = Counter()
     for i, minute in enumerate(rows):
@@ -242,12 +245,8 @@ def _lines(title: str, lines: list[Seen], empty: str, stacks: set[str], detail: 
 
 
 def _masked(entry: Entry) -> tuple[str, str, list[str]]:
-    """Message, service and stack lines, cleaned and then masked. Cleaning first matters: it joins what
-    spaces or control characters kept apart, such as "password" + 30 spaces + "= x", which masking would
-    otherwise miss and cleaning would then join. The lines are masked together, so that a "password:" with its
-    value on the next line is recognised."""
-    lines = [clean(entry.message), *(clean(line) for line in entry.extra)]
-    message, *extra = redact("\n".join(lines)).split("\n")
+    """Message, service and stack lines, cleaned and then masked: see clean_and_mask."""
+    message, *extra = clean_and_mask([entry.message, *entry.extra])
     return message, redact(clean(entry.service)), [line for line in extra if line]
 
 
@@ -278,7 +277,7 @@ def _no_spike(timeline: Timeline) -> list[str]:
     return out
 
 
-def _hints(spikes: list[Spike]) -> list[str]:
+def _hints(spikes: list[Spike], masked: bool) -> list[str]:
     out = ["", "## logdetective's ranking (a hint, not proof)", "",
            "Points for appearing shortly before the errors, mentioning a change or limit, coming from a service "
            "that rarely logs anything new, being a warning or error, sharing rare words with the errors, and "
@@ -287,7 +286,7 @@ def _hints(spikes: list[Spike]) -> list[str]:
         out += ["", f"Spike {number}:", ""]
         if not spike.suspects:
             out.append("- No suspects.")
-        visible = _visible_words(spike)
+        visible = None if masked else _visible_words(spike)  # masked logs gave only masked words
         out += [f"{rank}. {s.score}/100 {_code(s.template)}: {_plain(_reasons(s.reasons, visible))}"
                 for rank, s in enumerate(spike.suspects[:5], 1)]
     return out
@@ -302,7 +301,10 @@ def _visible_words(spike: Spike) -> set[str]:
     return {w.lower() for text in texts for w in _WORD.findall(redact(text))}
 
 
-def _reasons(reasons: list[str], visible: set[str]) -> str:
+def _reasons(reasons: list[str], visible: set[str] | None) -> str:
+    if visible is None:
+        return "; ".join(reasons)
+
     def keep_visible(match: re.Match) -> str:
         words = [w for w in match[1].split(", ") if all(x.lower() in visible for x in _WORD.findall(w))]
         return f" ({', '.join(words)})" if words else ""

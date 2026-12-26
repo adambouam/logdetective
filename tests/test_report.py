@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import time
+import unittest
 from pathlib import Path
 from unittest import mock
 
@@ -238,6 +239,40 @@ class ForAi(CliTest):
         code, out, err = self.run_cli("words.log", "--for-ai", "-")
         self.assertEqual((code, out), (2, ""))
         self.assertIn("No log entries", err)
+
+    def test_a_long_line_is_masked_before_it_is_shortened(self):
+        self.outage_log()
+        self.write("app/key.log", "2026-03-10 09:39:10 INFO loading " + "k" * 1100 + " -----BEGIN PRIVATE KEY-----\n"
+                   "  MIIzebraPRIVATEBODY\n  -----END PRIVATE KEY-----\n"
+                   "2026-03-10 09:39:20 INFO GET /api/v1/" + "segment/" * 130 + " failed with 414\n")
+        out = self.run_cli("app", "--for-ai", "-")[1]
+        self.assertNotIn("zebraPRIVATEBODY", out)
+        self.assertIn("INFO key: GET /api/v1/segment/segment/", out)  # the start of a long line stays
+
+    def test_masked_logs_keep_every_word_of_the_ranking(self):
+        lines = [f"2026-03-10 09:{m:02d}:{s:02d} INFO request handled" for m in range(60) for s in (0, 30)]
+        lines += ["2026-03-10 09:39:00 WARN PaymentService pool limit lowered"]
+        lines += [f"2026-03-10 09:40:{s:02d} ERROR PaymentGateway pool exhausted in checkout" for s in range(60)]
+        self.write("app/web.log", "\n".join(lines) + "\n")
+        self.assertIn("shares words with the errors (payment, pool)", self.run_cli("app", "--for-ai", "-")[1])
+
+    def test_silence_until_after_the_counted_minutes_shows_as_zero(self):
+        lines = [f"2026-03-10 09:{m:02d}:{s:02d} INFO ok" for m in [*range(41), *range(53, 60)] for s in (0, 30)]
+        lines += [f"2026-03-10 09:40:{s:02d} ERROR boom" for s in range(60)]
+        self.write("app/web.log", "\n".join(lines) + "\n")
+        out = self.run_cli("app", "--for-ai", "-")[1]
+        self.assertIn("| 09:41 | 0 | 0 | - |", out)
+        self.assertIn("| 09:46 | 0 | 0 | - |", out)
+
+    @unittest.skipIf(os.name == "nt", "Windows cannot name a file with bytes that are not text")
+    def test_a_file_name_that_is_not_utf8_does_not_crash_a_pipe(self):
+        self.outage_log()
+        os.rename("app/web.log", os.fsdecode(b"app/caf\xe9.log"))
+        done = subprocess.run([sys.executable, "-m", "logdetective", "app", "--for-ai", "-"], cwd=self.dir,
+                              env={**os.environ, "PYTHONPATH": str(ROOT)}, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(b"## Files", done.stdout)
 
     def test_only_the_text_on_standard_output(self):
         self.outage_log()

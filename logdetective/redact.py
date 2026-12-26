@@ -132,3 +132,19 @@ def cut(text: str, limit: int) -> str:
     head = text[:limit]
     end = max(head.rfind(c) for c in " \t\n\"',;(){}[]<>")
     return head[:end + 1].rstrip() + " ..."
+
+
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+def clean(text: str, limit: int = 0) -> str:
+    """Make log text safe for a terminal: no escape codes, one line."""
+    text = " ".join(_CONTROL.sub("", text).split())
+    return text[:limit - 3] + "..." if limit and len(text) > limit else text
+
+
+def clean_and_mask(lines: list[str]) -> list[str]:
+    """Clean each line, then mask them together. Cleaning first joins what spaces or control characters kept
+    apart, such as "password" + 30 spaces + "= x", which masking would miss and a later cleaning would join.
+    Masking them together recognises a "password:" with its value, or a private key, over several lines."""
+    return redact("\n".join(clean(line) for line in lines)).split("\n")
