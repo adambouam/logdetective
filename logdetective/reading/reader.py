@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import timezone, tzinfo
 from pathlib import Path
 
+from logdetective.reading import events
 from logdetective.reading.journal import Journal, message_of, service_of
 from logdetective.reading.timestamps import TimeParser
 from logdetective.redact import cut
@@ -113,8 +114,11 @@ _REDIS = re.compile(r"\d+:[A-Z]\s*")
 _JUL_FIRST = re.compile(r"\w{3} \d{1,2}, \d{4},? \d{1,2}:\d\d:\d\d [AP]M (?P<logger>[\w.$]+)(?: \S+)?$")
 _JUL_SECOND = re.compile(r"(SEVERE|WARNING|INFO|CONFIG|FINE|FINER|FINEST): (.*)")
 _WINDOWS_PARTS = [re.compile(pattern) for pattern in (  # searched one by one, so odd lines stay quick
-    r"<Provider Name=['\"]([^'\"<>]*)", r"<Level>(\d)", r"SystemTime=['\"]([^'\"<>]*)")]
+    r"<Provider Name=['\"]([^'\"<>]*)", r"<Level>(\d)", r"SystemTime=['\"]([^'\"<>]*)",
+    r"<EventID\b[^<>]*>(\d{1,10})<")]
 _WINDOWS_TEXT = re.compile(r"<(?:Data|Message)\b[^<>]*>([^<]+)<")
+_DIRECTION_MARKS = {0x200E: None, 0x200F: None}  # Windows puts them around each part of a date
+_SHORT_TITLE = 40  # characters; "Config Read Failed" alone says little
 _WINDOWS_LEVELS = {"1": "FATAL", "2": "ERROR", "3": "WARN", "5": "DEBUG"}
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _BAD_WORDS = re.compile(
@@ -236,6 +240,9 @@ class LogReader:
             if not stat.S_ISREG(info.st_mode):
                 stats.problem = "not a regular file, skipped"
                 return
+            if events.available() and events.is_log_file(path):
+                yield from self._events(events.in_file(path), stats)
+                return
             with _open_text(path, stats) as stream:
                 if stream is None:
                     return
@@ -290,6 +297,24 @@ class LogReader:
         elif failed:
             stats.failed = True
             stats.problem = said.splitlines()[-1] if said else "journalctl failed"
+
+    def read_events(self, log: events.Events) -> Iterator[Entry]:
+        """Read a part of the Windows event log."""
+        stats = self._new_source(log.name)
+        try:
+            yield from self._events(log, stats)
+        except OSError as exc:
+            stats.failed = True
+            stats.problem = f"cannot read: {exc.strerror or exc}"
+
+    def _events(self, log: events.Events, stats: FileStats) -> Iterator[Entry]:
+        with log.open(self.progress) as (stream, problem):
+            yield from self._entries(stream, TimeParser(self.tz), stats)
+            said = problem()
+        if said:
+            self.progress()  # raises when it was the user who ended it
+            stats.failed = True
+            stats.problem = f"cannot read: {said}"
 
     def _new_source(self, name: str) -> FileStats:
         stats = FileStats(name)
@@ -430,6 +455,10 @@ class _open_text:
         if head.startswith(b"LPKSHHRH"):
             self.stats.problem = "systemd journal file, read the journal with --journal or /journal"
             return None
+        if head.startswith(events.FILE_START):
+            self.stats.problem = ("Windows event log file, read it on Windows with the ending .evtx, or export it "
+                                  "there as XML")
+            return None
         packed = next((name for magic, name in _PACKED.items() if head.startswith(magic)), "")
         if packed:
             self.stats.problem = f"{packed} compression is not supported, unpack it first"
@@ -507,7 +536,15 @@ def _records(stream) -> Iterator[tuple[str, bool, int]]:
         break
     if skipped:
         yield "", False, skipped
-    if _JSON_START.match(first[:200].rstrip("\r\n") if len(first) < 200 else first[:200]):
+    # The Event Viewer writes the first line of its XML on its own.
+    if first.startswith("<?xml") and first.endswith("\n") and not _EVENTS_START.match(first):
+        following = stream.readline(MAX_LINE)
+        if not _EVENTS_START.match(following):
+            yield first.rstrip("\r\n"), False, 1
+        first = following
+    if _EVENTS_START.match(first):
+        yield from _event_records(stream, first)
+    elif _JSON_START.match(first[:200].rstrip("\r\n") if len(first) < 200 else first[:200]):
         yield from _json_objects(stream, first.lstrip("\ufeff"))
     else:
         for line, was_cut in _lines(stream, first):
@@ -561,6 +598,42 @@ def _json_objects(stream, text: str) -> Iterator[tuple[str, bool, int]]:
             continue
         yield json.dumps(value, ensure_ascii=False), False, text.count("\n", at, end)
         at = end
+
+
+_EVENTS_START = re.compile(r"\s{0,20}(?:<\?xml[^<>]{0,200}\?>\s{0,20})?<Events?[\s>]")
+_EVENT_START = re.compile(r"<Event[\s>]")
+_AROUND_EVENTS = re.compile(r"</?Events\b[^<>]*>|<\?xml\b[^<>]*>")
+
+
+def _event_records(stream, text: str) -> Iterator[tuple[str, bool, int]]:
+    """Events of the Windows event log. Windows writes them one after the other without a line end,
+    while their texts may have several lines. So each event counts as one line."""
+    end_mark, at, more = "</Event>", 0, True
+    while True:
+        end = text.find(end_mark, at)
+        if end >= 0:
+            start = max((m.start() for m in _EVENT_START.finditer(text, at, end)), default=end)
+            yield from _around_events(text[at:start])  # also an event that was cut off
+            if start < end:
+                yield text[start:end + len(end_mark)], False, 1
+            at = end + len(end_mark)
+        elif more and len(text) - at < MAX_LINE:
+            chunk = stream.read(max(1 << 16, len(text) - at))
+            more = bool(chunk)
+            text, at = text[at:] + chunk, 0
+        else:  # no event ends here: keep a half-read last line for later
+            cut_at = (text.rfind("\n", at) + 1 if more else 0) or len(text)
+            yield from _around_events(text[at:cut_at])
+            at = cut_at
+            if not more:
+                return
+
+
+def _around_events(text: str) -> Iterator[tuple[str, bool, int]]:
+    """What stands between events is read as ordinary lines, except for the frame of an export."""
+    for line in _AROUND_EVENTS.sub("", text).split("\n"):
+        if line and not line.isspace():
+            yield line.rstrip("\r")[:MAX_LINE], len(line) > MAX_LINE, 1
 
 
 _NEXT_OBJECT = re.compile(r"\n\s{0,8}\{")
@@ -725,15 +798,25 @@ def _without_header(rest: str) -> str:
 
 def _from_windows(line: str, times: TimeParser, service: str):
     """One event of the Windows event log, exported as XML."""
-    line = cut(line, MAX_TEXT)
-    source, level, written = (part.search(line) for part in _WINDOWS_PARTS)
+    source, level, written, number = (part.search(line) for part in _WINDOWS_PARTS)
     ts = times.value(written[1]) if written else None
     if ts is None:
         return "no timestamp"
-    message = " ".join(" ".join(_WINDOWS_TEXT.findall(line)).split()) or "(empty message)"
-    return Entry(ts, _WINDOWS_LEVELS.get(level[1] if level else "", "INFO"),
-                 (html.unescape(source[1]) if source else "") or service,
-                 cut(html.unescape(message), MAX_TEXT), line, "", 0)
+    level = _WINDOWS_LEVELS.get(level[1] if level else "", "INFO")
+    service = (html.unescape(source[1]) if source else "") or service
+    start, end = line.find("<Message>"), line.find("</Message>")
+    text = html.unescape(line[start + 9:end]).translate(_DIRECTION_MARKS) if 0 <= start < end else ""
+    rows = [row.rstrip() for row in text.splitlines() if row and not row.isspace()]
+    if not rows:  # exported without the messages, or the program that knows them is gone
+        message = " ".join(html.unescape(" ".join(_WINDOWS_TEXT.findall(line))).split())
+        message = " ".join(filter(None, (number and f"Event {number[1]}:", message))) or "(empty message)"
+        return Entry(ts, level, service, cut(message, MAX_TEXT), cut(line, MAX_TEXT), "", 0)
+    first = rows.pop(0)
+    while rows and (first.endswith(":") or len(first) < _SHORT_TITLE):  # "It failed with this error:"
+        first = f"{first} {rows.pop(0).strip()}"
+    named = f"{service} (event {number[1]})" if number else service
+    return Entry(ts, level, service, cut(" ".join(first.split()), MAX_TEXT), cut(f"{named}: {first}", MAX_TEXT), "", 0,
+                 [cut(row, MAX_EXTRA_LINE) for row in rows[:MAX_EXTRA_LINES]], max(0, len(rows) - MAX_EXTRA_LINES))
 
 
 def _text_level(prefix: str, rest: str) -> str:

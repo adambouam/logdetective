@@ -28,7 +28,7 @@ from logdetective.finding.analysis import Suspect
 from logdetective.finding.timeline import Pattern
 from logdetective.output import hints
 from logdetective.output.report import OutputError, check_output, clean
-from logdetective.reading import docker, journal
+from logdetective.reading import docker, events, journal
 from logdetective.reading.docker import Container
 from logdetective.reading.remote import Machine, known_machines
 from logdetective.reading.timestamps import format_utc, parse_tz
@@ -87,6 +87,7 @@ class Shell:
         self.commands = {c.name: c for c in (
             Command("scan", "PATH", "Load a file, folder or glob", self.cmd_scan),
             Command("journal", "[PERIOD]", "Load the system journal, such as 2h, 7d or boot", self.cmd_journal),
+            Command("events", "[PERIOD]", "Load the Windows event log, such as 2h, 7d or boot", self.cmd_events),
             Command("docker", "[NAME [PERIOD]]", "Load the logs of containers, such as shop 2h", self.cmd_docker),
             Command("remote", "[USER@HOST]", "Run commands and read logs there; off comes back", self.cmd_remote),
             Command("suspects", "", "What probably caused the outage", self.cmd_suspects),
@@ -376,6 +377,7 @@ class Shell:
             option("Scan this folder", lambda: self.load(lambda: self.case.add_files(["."]))),
             option("Try the demo", lambda: self.cmd_demo("")),
             *([option("System journal", lambda: self.cmd_journal(""))] if journal.available() else []),
+            *([option("Event log", lambda: self.cmd_events(""))] if events.available() else []),
             option("Help", lambda: self.cmd_help("")), option("Exit", lambda: self.cmd_exit(""))])
 
     def need_logs(self) -> None:
@@ -504,10 +506,23 @@ class Shell:
             journal.period(period)  # complain before anything is loaded
             self.reconnect()
             return self.load(lambda: self.case.add_journal(period, self.machine))
+        return self._choose_period("How much of the system journal?", self.cmd_journal)
+
+    def cmd_events(self, period: str) -> Menu | None:
+        if self.machine:
+            raise ValueError("The Windows event log is only read on this computer. /remote off comes back to it.")
+        if not events.available():
+            raise ValueError("This system has no Windows event log. /journal loads the system journal of Linux.")
+        if not period:
+            return self._choose_period("How much of the Windows event log?", self.cmd_events)
+        events.period(period)  # complain before anything is loaded
+        return self.load(lambda: self.case.add_events(period))
+
+    @staticmethod
+    def _choose_period(question: str, command) -> Menu:
         choices = (("Last hour", "1h"), ("Last 6 hours", "6h"), ("Last 24 hours", "24h"),
                    ("Last 7 days", "7d"), ("Since the last start of this machine", "boot"))
-        return Menu("How much of the system journal?", [
-            option(text, lambda p=p: self.cmd_journal(p)) for text, p in choices])
+        return Menu(question, [option(text, lambda p=p: command(p)) for text, p in choices])
 
     def cmd_docker(self, argument: str) -> Menu | None:
         """Load containers by name, project or service. What is missing is asked."""

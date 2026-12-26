@@ -22,7 +22,7 @@ from logdetective.finding.evidence import gather
 from logdetective.output.for_ai import MAX_SPIKES, for_ai, second_read_note
 from logdetective.output.report import (clean, count_errors, file_remarks, html_report, write_output,
                                         zone_note)
-from logdetective.reading import journal
+from logdetective.reading import events, journal
 from logdetective.reading.reader import ERROR_LEVELS, LEVELS, Entry, FileStats, LogReader, find_files
 from logdetective.reading.docker import Container, Logs
 from logdetective.reading.remote import Files, Machine
@@ -61,6 +61,7 @@ class Investigation:
         self.sources: list[Source] = []
         self.given: list[str] = []  # the paths as the user wrote them
         self._containers: set[tuple[str, str]] = set()  # machine and name, of all containers read
+        self._events = False  # the Windows event log is loaded
         self._remote: set[tuple[str, str]] = set()  # machine and file, of all files read from machines
         self._forget_results()
         self.reset_filters()
@@ -151,6 +152,15 @@ class Investigation:
         messages = self.add([], [lambda reader: reader.read_journal(chosen)])
         hint = hints.access_there(self.stats[-1:])
         return messages + ([hint] if hint else [])
+
+    def add_events(self, period: str) -> list[str]:
+        if self._events:
+            raise ValueError("The event log is loaded already. /new starts over.")
+        before = len(self.stats)
+        messages = self.add([], [lambda reader, log=log: reader.read_events(log) for log in events.period(period)])
+        failed = [s for s in self.stats[before:] if s.failed]
+        self._events = len(failed) < len(self.stats) - before
+        return messages + [f"{s.path}: {s.problem}" for s in failed]
 
     def add_docker(self, chosen: list[Container], start: str, machine: Machine | None = None) -> list[str]:
         place = machine.label if machine else ""

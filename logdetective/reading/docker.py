@@ -7,9 +7,7 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import re
-import select
 import shlex
 import subprocess
 import time
@@ -18,12 +16,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 
 from logdetective.reading import journal
+from logdetective.reading.pipe import Output, hidden
 from logdetective.reading.remote import Machine
 
-WINDOWS = os.name == "nt"
 PATIENCE = 20  # seconds for the list of containers
 MAX_CONTAINERS = 1000
-TAIL = 2000  # bytes at the end of the output, where docker says what went wrong
 _MISSING = (FileNotFoundError, PermissionError)  # the second when it finds only a folder of that name
 _NAME = re.compile(r"[A-Za-z0-9][\w.-]{0,250}", re.A)
 _STAMP = re.compile(r"\d{4}-\d\d-\d\dT")
@@ -54,7 +51,7 @@ def containers(machine: Machine | None = None) -> list[Container]:
                 output = running.stdout.read(1 << 24)
                 code, said = running.wait(), running.messages()
         else:
-            done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=PATIENCE, **_hidden())
+            done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=PATIENCE, **hidden())
             output, code, said = done.stdout, done.returncode, done.stderr.decode("utf-8", "replace")
     except _MISSING:
         code, said = 127, ""
@@ -112,7 +109,7 @@ class Logs:
         before = len(reader.stats)
         try:
             with self._open(command) as (pipe, wait):
-                output = _Output(pipe, None if self.machine else reader.progress)
+                output = Output(pipe, None if self.machine else reader.progress)
                 yield from reader.read_stream(io.BufferedReader(output, 1 << 16), self.name(container),
                                               container.service or container.name, machine=label)
                 if output.ended:  # it is not read to the end when it is no text
@@ -138,37 +135,13 @@ class Logs:
                 yield running.stdout, running.wait
             return
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, bufsize=0, **_hidden())
+                                   stderr=subprocess.STDOUT, bufsize=0, **hidden())
         try:
             yield process.stdout, process.wait
         finally:
             process.kill()
-            process.stdout.close()
             process.wait()
-
-
-class _Output(io.RawIOBase):
-    """Remembers the end of what docker prints. While docker looks for the start in a large log, it
-    prints nothing for a while, so `waiting` is called, which raises when the user wants to stop."""
-
-    def __init__(self, pipe, waiting=None):
-        self._pipe, self._waiting, self.tail, self.ended = pipe, waiting, b"", False
-
-    def readable(self) -> bool:
-        return True
-
-    def readinto(self, buffer) -> int:
-        while self._waiting and not WINDOWS and not select.select([self._pipe], [], [], 0.2)[0]:
-            self._waiting()
-        count = self._pipe.readinto(buffer)
-        self.ended = not count
-        self.tail = (self.tail + bytes(buffer[max(0, count - TAIL):count]))[-TAIL:]
-        return count
-
-
-def _hidden() -> dict:
-    """No window of its own on Windows, and Ctrl+C stays ours."""
-    return {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {"start_new_session": True}
+            process.stdout.close()
 
 
 def _explained(code: int | None, said: str, machine: Machine | None) -> str:

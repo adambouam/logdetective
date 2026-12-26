@@ -85,6 +85,18 @@ The model is Claude Code: full window, input box always at the bottom, buttons t
 - **No end is given to `docker logs`,** unlike the journal: reading again gets newer lines, as with files.
 - Not built yet: Podman, Kubernetes, and an option for scripts. `docker logs -t shop | logdetective` works there.
 
+### Windows event log
+
+- **Only `wevtutil qe` is ever run,** with its full path, because Windows looks for programs in the current folder first,
+  and that may be a folder of somebody's logs. It was checked that reading a `.evtx` file does not change it.
+- **System and Application, not Security.** That one needs an administrator, and is about logins, not outages.
+- **The message of the Event Viewer is used,** although it takes 15 times longer than the bare data (about 1,000 events
+  a second). Without it an event is only a number and a few values.
+- **Each event counts as one line,** since Windows writes all of them into a single one.
+- **On Windows a thread reads the pipe.** Windows cannot wait for a pipe with a time limit, and asking again and again
+  whether something has arrived was 80 times slower.
+- Not built yet: an option for scripts, and the event log of another machine.
+
 ### Shell commands
 
 - **A `!` must be typed.** A pasted one is refused, although Claude Code allows it, because people paste text

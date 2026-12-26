@@ -177,6 +177,10 @@ For a port or key, use an entry in `~/.ssh/config`, or `LOGDETECTIVE_SSH="ssh -p
 
 - **System journal:** the *System journal* button, `/journal 2h`, or `logdetective --journal 2h`. It
   runs `journalctl`, which only reads, and keeps the real severity and unit names.
+- **Windows event log:** the *Event log* button or `/events 2h` on Windows. It runs `wevtutil`, which only reads here,
+  and loads the logs System and Application. A file such as `C:\saved\System.evtx` opens like any other log, but only on
+  Windows. The log Security needs a terminal opened as administrator: save it there with
+  `wevtutil epl Security security.evtx`, and open that file.
 - **Piped logs:** add `-i -` to open them in the window.
   ```sh
   docker logs -t shop 2>&1 | logdetective
@@ -221,7 +225,7 @@ rest is still analysed), 2 wrong usage or nothing to read.
 - JSON lines and plain text, also mixed in one file, plain or gzipped. Docker and Kubernetes
   wrappers, logfmt, syslog, and Apache or nginx logs work as well.
 - Also JSON arrays and JSON spread over several lines, CSV with a header line, IIS, Redis, Rails,
-  Serilog, `java.util.logging`, and Windows events exported as XML.
+  Serilog, `java.util.logging`, and Windows events: exported as XML, or on Windows also `.evtx` files.
 - Timestamps: ISO 8601, syslog, Apache/nginx, `10 Mar 2026`, `20.12.2026`, `12/20/2026 9:15 AM`, glog,
   and Unix time. When a file never shows whether `05/06/2026` is May or June, or gives only a time of
   day, the summary says what was assumed.

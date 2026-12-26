@@ -2,6 +2,15 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
+## Next
+
+- `/events` loads the Windows event log, for example `/events 2h`, with the same choices as `/journal`. There is also a
+  button for it. It reads the logs System and Application, with the messages the Event Viewer shows.
+- Files of the Windows event log (`.evtx`) can be opened on Windows.
+- Windows events exported as XML are read completely. Windows writes all of them into one line, and only the first one
+  was read.
+- On Windows, Ctrl+C now also stops `/docker` while Docker is silent, for example while it searches a large log.
+
 ## 1.10.0 (2026-12-26)
 
 - `/docker` loads the logs of Docker containers: choose one from a list, or all of a Compose project at once, and how

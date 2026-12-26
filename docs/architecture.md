@@ -1,7 +1,7 @@
 # How logdetective works
 
 ```
-files, pipes, journal, !commands
+files, pipes, journal, event log, !commands
    │  reading/    one entry at a time: time, level, service, message, stack trace
    ▼
  Entry
@@ -24,6 +24,8 @@ sample lines per pattern stay. That is why tracing a request reads the files aga
 | `reading/timestamps.py` | `TimeParser`, one per file, remembers which format worked last |
 | `reading/reader.py` | `LogReader`: opens files, joins stack traces, understands all formats, counts bad lines |
 | `reading/journal.py` | the systemd journal |
+| `reading/events.py` | the Windows event log, and its `.evtx` files |
+| `reading/pipe.py` | `Output`: what a program prints, and still notices Ctrl+C while it is silent |
 | `reading/docker.py` | the list of containers, and `Logs`: what they print as a source |
 | `reading/remote.py` | `Machine`: a connection through the user's `ssh`; `Files`: logs there as a source |
 | `reading/grep.py` | takes off the file names and line numbers that `grep` adds |

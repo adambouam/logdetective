@@ -334,6 +334,13 @@ def event_xml(e):
             f"<TimeCreated SystemTime='{iso(e.at, 6)}'/></System><EventData><Data>{e.message}</Data></EventData></Event>")
 
 
+def event_viewer(e):
+    """An event as Windows writes it, with its message in several lines."""
+    message = "&#13;&#10;".join([e.message, "", *(line.replace("<", "&lt;") for line in e.trace)])
+    return event_xml(e).replace("<Level>", "<EventID Qualifiers='0'>1000</EventID><Level>", 1).replace(
+        "</Event>", f"<RenderingInfo Culture='en-US'><Message>{message}</Message></RenderingInfo></Event>")
+
+
 FORMATS = {
     "jboss.log": jboss,
     "log4j-kafka-style.log": lambda e: with_trace(f"[{timestamp(e.at)}] {e.level} [{e.thread}]: {e.message} ({e.logger})", e),
@@ -467,6 +474,8 @@ def unstructured_variants():
     yield "json-array-by-line.json", ("[\n" + ",\n".join(FORMATS["json-ecs.json"](e) for e in events) + "\n]\n").encode(), good
     yield "multi-line-sql.log", "\n".join(
         f"{timestamp(e.at)} {e.level} {e.message}\n  SELECT *\n  FROM orders o\n  WHERE o.id = {e.ms}\n;" for e in events).encode(), good
+    yield "event-viewer-one-line.xml", ("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>\n<Events>"
+                                        + "".join(map(event_viewer, events)) + "</Events>").encode(), good
 
 
 def structured_variants(seed):
