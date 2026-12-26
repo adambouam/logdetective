@@ -2,7 +2,7 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
-## Next
+## 1.7.1 (2026-12-26)
 
 - In the input box, the `!` of a shell command now takes the place of the `❯` instead of standing behind it.
 - The note after **Copy for AI** is shorter.
