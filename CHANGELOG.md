@@ -2,7 +2,7 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
-## Next
+## 1.9.0 (2026-12-26)
 
 - `/remote` alone lists the machines of your `~/.ssh/config` and those you were on since you opened the window, to
   choose from. Tab completes their names.
