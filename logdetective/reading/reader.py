@@ -90,8 +90,10 @@ _PADDED_LEVEL = re.compile(r"\s{1,40}[\[(]?(?:" + _UPPER + r")\b")  # "  WARN x"
 _PADDED_ERROR = re.compile(r"\s{1,40}(?:\[(?:error|fatal|critical)\]|(?:error|fatal|critical): ?"
                            r"(?!\s{0,40}(?:null|none|nil|undefined|false|0|''|\"\"|\[\]?|\{\}?)?,?\s{0,40}$))", re.I)
 # How the last words of a program begin. A logger prints a traceback too, but only below its own message.
-_DIED = re.compile(r"panic: |Exception in thread ")
-_UNCAUGHT = re.compile(r"[A-Z]\w{0,80}(?:Error|Exception): ")  # without a package, so not Java
+_COUNTER = r"(?!(?i:\d[\d.]{0,20}|none|null|true|false)\s{0,40}$)"  # "TimeoutError: 0" in a summary is no crash
+_DIED = re.compile(r"panic: " + _COUNTER + r"|Exception in thread ")
+# Without a package, so not Java. Python names the missing key, which may be a number.
+_UNCAUGHT = re.compile(r"[A-Z]\w{0,80}(?:Error|Exception): " + _COUNTER + r"|KeyError: ")
 _TRACEBACK = "Traceback (most recent"
 _TRACE_START = re.compile(r"(?:\s{1,40}\+ Exception Group )?Traceback \(most recent")
 _ANOTHER_CAUSE = ("During handling of the above", "The above exception was")
@@ -158,6 +160,7 @@ class Entry:
     until: float = 0.0  # when the last attached line was written, if that is known
     last: str = ""  # the last attached line, also if it was dropped
     traced: bool = False  # whether a stack trace is attached
+    crashed: bool = False  # the first line of a crash, not a message that a program logged
 
     def full_text(self) -> str:
         text = "\n".join([self.raw, *self.extra])
@@ -777,7 +780,11 @@ def _from_program_in_syslog(prefix: str, rest: str, line: str, ts: float, times:
                         and not _EXCEPTION.match(body)):  # that may be a message of its own
             return Attached(body)
     if _begins_crash(body) and header[1] not in _LEVEL_NAMES:
-        return _crash(body, line, ts, service)
+        entry = _crash(body, line, ts, service)
+        priority = _PRI.match(prefix)
+        if priority and _priority_level(int(priority[1])) == "WARN":
+            entry.level = "WARN"  # chosen by the program; "info" is only what everything gets
+        return entry
     if not (_OWN_TIME.match(body) or body.startswith("{") and body.endswith("}")):
         return None
     entry = _from_container(body, line, ts, times, service, None)
@@ -833,7 +840,7 @@ def _is_crash(line: str, current: Entry) -> bool:
         return not (traceback and current.last.startswith(_ANOTHER_CAUSE) or java and not current.last[:1].isspace())
     if java:
         return False  # loggers print these below their own message
-    if _begins_crash(current.message):
+    if current.crashed and not traceback:
         return True
     if current.level in ERROR_LEVELS or current.level == "UNKNOWN" and _BAD_WORDS.search(current.message):
         return False  # "could not save: failed", with the reason below
@@ -844,7 +851,7 @@ def _is_crash(line: str, current: Entry) -> bool:
 def _crash(text: str, line: str, ts: float, service: str) -> Entry:
     """The first line of a crash. It names no level, and a word such as DEBUG in it is none."""
     entry = _from_text("", " " + text, line, ts, service)
-    entry.level = "ERROR"
+    entry.level, entry.crashed = "ERROR", True
     return entry
 
 
@@ -869,10 +876,11 @@ def _from_text(prefix: str, rest: str, line: str, ts: float, service: str,
             service = header[2] if header[2] != "-" else service
             rest = rest[header.end():]
         prefix = ""
+    host = ""
     syslog = _SYSLOG.match(rest)
     # Without a [pid], "word word: " is only a syslog header if the line is syslog-style.
     if syslog and (syslog[3] or is_syslog):
-        level = level or _LEVEL_NAMES.get(syslog[1])  # "ERROR shop[7]: ..." has a level instead of a host
+        host = syslog[1]
         if syslog[2].rstrip(":").upper() not in _LEVEL_NAMES:
             service = syslog[2].rsplit("/", 1)[-1]
             rest = rest[syslog.end():]
@@ -884,6 +892,8 @@ def _from_text(prefix: str, rest: str, line: str, ts: float, service: str,
         level = level or _LEVEL_NAMES[first["level"].upper()]
         rest = (first["label"] or "") + rest[first.end():].lstrip()
     level = level or _text_level(prefix, rest)
+    if level == "UNKNOWN" and host in _LEVEL_NAMES:  # "ERROR shop[7]: ..." has a level instead of a host
+        level = _LEVEL_NAMES[host]
     if "service=" in rest or "app=" in rest or "component=" in rest:
         named = _SERVICE_KV.search(rest)
         service = named[1] if named else service
@@ -1092,7 +1102,8 @@ def _from_journal(data: dict, times: TimeParser, current: Entry | None):
     priority = str(data.get("PRIORITY", ""))
     if above and priority in tuple("0123") and above.level not in ERROR_LEVELS:
         above = None  # an error of its own, not the rest of a harmless message
-    if above and _EXCEPTION.match(first) and _EXCEPTION.match(above.message):
+    if (above and _EXCEPTION.match(first) and _EXCEPTION.match(above.message) and first != above.message
+            and not (_in_python(above) and _ends_python(first, above))):
         above = None  # two errors in quick succession
     assumed = times.assumed_zone, set(times.unclear_zones), times.assumed_year
     entry = _from_container(first or "(empty message)", first, ts, times, service, above)
@@ -1108,7 +1119,9 @@ def _from_journal(data: dict, times: TimeParser, current: Entry | None):
     if priority in tuple("01234567"):
         level = _json_level(int(priority))
         # systemd files everything a program prints under "info", so there the text decides.
-        if int(priority) <= 4:
+        if entry.crashed and level == "WARN":
+            entry.level = level
+        elif int(priority) <= 4:
             entry.level = max(level, entry.level, key=_SEVERITY.index)
         elif entry.level == "UNKNOWN" and not _BAD_WORDS.search(entry.message):
             entry.level = level

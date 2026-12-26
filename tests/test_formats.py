@@ -264,6 +264,8 @@ class TwoTimestamps(Case):
             for text in ("No disk", "2026-12-20 09:15:30 No disk"):
                 entry, = self.read(f"{stamp} ERROR shop[7]: {text}\n")
                 self.assertEqual((entry.level, entry.service), ("ERROR", "shop"))
+            entry, = self.read(f"{stamp} INFO shop[7]: ERROR could not save\n")
+            self.assertEqual(entry.level, "ERROR")
 
     def test_programs_with_their_own_time_in_syslog(self):
         for text, level, message in (
@@ -386,15 +388,44 @@ class Crashes(Case):
                 self.assertEqual([(level, n) for level, _, n in self.wrapped(wrapper, "INFO start", *group)],
                                  [("INFO", 0), ("ERROR", 5)])
 
+    def journal(self, *rows, priority=6):
+        """Each row is a text, or (seconds later, text)."""
+        rows = [row if isinstance(row, tuple) else (i / 1000, row) for i, row in enumerate(rows)]
+        return self.read("".join(json.dumps({
+            "__REALTIME_TIMESTAMP": str(int((WHEN + later) * 1e6)), "PRIORITY": str(priority),
+            "SYSLOG_IDENTIFIER": "shop", "MESSAGE": text}) + "\n" for later, text in rows if text))
+
+    def test_one_crash_is_one_error(self):
+        python, node = self.CRASHES["python"], self.CRASHES["node"]
+        for level, rows in (("ERROR", ("Exception in thread Thread-1 (run):", *python)),
+                            ("ERROR", ("ERROR ValueError: disk", *python)), ("ERROR", ("ERROR TypeError: x", *node)),
+                            ("WARN", ("WARN ConnectionError: timed out, retrying", *python))):
+            for wrapper in self.WRAPPERS:
+                with self.subTest(wrapper=wrapper, first=rows[0]):
+                    self.assertEqual([(a, n) for a, _, n in self.wrapped(wrapper, *rows)], [(level, len(rows) - 1)])
+            with self.subTest(wrapper="journal", first=rows[0]):
+                self.assertEqual([(e.level, len(e.extra)) for e in self.journal(*rows)], [(level, len(rows) - 1)])
+
+    def test_the_program_itself_says_it_is_a_warning(self):
+        text = "ConnectionError: timed out, retry 1 of 5"
+        self.assertEqual([e.level for e in self.journal(text, priority=4)], ["WARN"])
+        for priority, level in ((12, "WARN"), (11, "ERROR"), (14, "ERROR")):
+            entry, = self.read(f"<{priority}>Dec 20 09:15:30 host shop[7]: {text}\n")
+            self.assertEqual(entry.level, level)
+
+    def test_counters_are_no_crashes(self):
+        rows = "INFO summary:", "TimeoutError: 0", "LastError: none", "RetryError: 1.5", "panic: false"
+        for wrapper in self.WRAPPERS:
+            with self.subTest(wrapper):
+                self.assertEqual(self.wrapped(wrapper, *rows), [("INFO", "summary", 4)])
+        self.assertEqual([x[0] for x in self.wrapped("docker", "INFO start", "KeyError: 0")], ["INFO", "ERROR"])
+
     def test_a_crash_in_the_journal(self):
-        def line(text, later):
-            return json.dumps({"__REALTIME_TIMESTAMP": str(int((WHEN + later) * 1e6)), "PRIORITY": "6",
-                               "SYSLOG_IDENTIFIER": "shop", "MESSAGE": text}) + "\n"
         for pause in (0.001, 5):  # right after a message, or on its own
             for name, crash in self.CRASHES.items():
                 with self.subTest(name, pause=pause):
-                    rows = [line("INFO start", 0)] + [line(x, pause + i / 1000) for i, x in enumerate(crash) if x]
-                    self.assertEqual([(e.level, len(e.extra)) for e in self.read("".join(rows))],
+                    rows = [(pause + i / 1000, text) for i, text in enumerate(crash)]
+                    self.assertEqual([(e.level, len(e.extra)) for e in self.journal((0, "INFO start"), *rows)],
                                      [("INFO", 0), ("ERROR", len([x for x in crash if x]) - 1)])
 
     def test_the_error_after_a_traceback(self):
