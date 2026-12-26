@@ -79,6 +79,8 @@ _STACK = re.compile(r"\s*at\s+\S|\s*File \"|Traceback|Caused by|panic:|goroutine
                     r"|\s*\.\.\. \d+ (?:more|common)|\s*[\w$.]*(?:Exception|Error)\b|#\d+ "
                     r"|\s+\S+\.(?:go|py|rb|js|ts|rs|php|c|cpp|java):\d+")
 _EXCEPTION = re.compile(r"[\w$]+(?:\.[\w$]+)*(?:Exception|Error)\b")
+# "java.io.IOException: lost" or "MemoryError", but not "PaymentError for order 7 failed", which is a message.
+_EXCEPTION_LINE = re.compile(r"[\w$]{1,80}(?:\.[\w$]{1,80}){0,20}(?:(?<=Exception)|(?<=Error))(?::|\s{0,40}$)")
 _CALL_LINE = re.compile(r"[\w./*()$-]{1,200}\(.{0,300}\)$")  # Go frames have no indent
 _CRI = re.compile(r"\s(?:stdout|stderr) [FP] ?")
 _SYSLOG = re.compile(r"\s(\S+) ([\w./@-]+)(\[\d+\])?: ?")
@@ -774,7 +776,7 @@ def _from_program_in_syslog(prefix: str, rest: str, line: str, ts: float, times:
         return None
     body, service = rest[header.end():], header[2].rsplit("/", 1)[-1]
     if current and 0 <= ts - current.ts <= 1 and header[0].rstrip() in current.raw[:MAX_EXTRA_LINE]:
-        if _continues_in_syslog(body, current, ts, exact=not is_syslog):
+        if _continues_in_syslog(body, current, ts, exact=not is_syslog and "." in line[:24]):
             return Attached(body) if body and not body.isspace() else JOINED
     if _begins_crash(body) and header[1] not in _LEVEL_NAMES:
         entry = _crash(body, line, ts, service)
@@ -801,7 +803,8 @@ def _continues_in_syslog(body: str, current: Entry, ts: float, exact: bool) -> b
     if current.crashed or current.traced:
         return not body or body.isspace() or _TRACE_LINE.match(body) is not None or _ends_trace(body, current)
     if _EXCEPTION.match(body):  # logged with the message above it, or a message of its own
-        return ts - current.ts < 0.05 and (exact or current.level in ("WARN", "ERROR", "FATAL"))
+        at_once = ts - current.ts < 0.05 and (exact or current.level in ("WARN", "ERROR", "FATAL"))
+        return at_once and _EXCEPTION_LINE.match(body) is not None
     return _STAMPED_TRACE.match(body) is not None
 
 
@@ -1002,7 +1005,8 @@ def _from_container(body: str, line: str, ts: float | None, times, service, curr
     if not body or body.isspace():
         return JOINED if current else "empty line"
     if current and (_TRACE_LINE.match(body) or current.extra and _ends_trace(body, current)):
-        own = (_is_crash(body, current) or body[0].isspace() and (
+        sentence = _EXCEPTION.match(body) and not _EXCEPTION_LINE.match(body)
+        own = (sentence or _is_crash(body, current) or body[0].isspace() and (
             _OWN_TIME.match(body.lstrip()) or current.level not in ERROR_LEVELS and _PADDED_ERROR.match(body)))
         if not own:
             return Attached(body)

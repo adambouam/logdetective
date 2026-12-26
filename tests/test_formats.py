@@ -293,6 +293,8 @@ class Hostile(Case):
                 "spaces after a label": stamp[:24] + "[a]" + " " * 15_000 + "y",
                 "crashes": "2026-12-20 09:15:30 x failed\n" + ("\t" + "a." * 250 + "\n") * 100
                            + "KeyError: x\n" * 20_000,
+                "long name": "2026-12-20T09:15:30.000000000Z INFO a\n2026-12-20T09:15:30.000000001Z " + "a.B" * (n // 3)
+                             + "Error x",
                 "parentheses": stamp + "x (a.b" * (n // 6), "nested json": "[\n" + '{"a":' * (n // 5),
                 "quotes": 'time,message\n' + '"' * n}.items():
             with self.subTest(name):
@@ -417,14 +419,30 @@ class Crashes(Case):
         self.assertEqual(len(self.journal("ERROR: TypeError: x", *self.CRASHES["node"])), 1)
         self.assertEqual(len(self.journal("MemoryError", "MemoryError")), 2)
 
+    def test_a_sentence_that_starts_with_an_exception_is_a_message(self):
+        for text in ("PaymentError for order 7 failed", "NetworkError while saving: refused",
+                     "a.b.PayException thrown, order failed"):
+            for first in ("INFO request done", "WARN pool low"):
+                for wrapper in self.WRAPPERS:
+                    if wrapper != "plain":  # there it has no time
+                        with self.subTest(wrapper=wrapper, first=first, text=text):
+                            self.assertEqual([x[0] for x in self.wrapped(wrapper, first, text)], [first[:4], "ERROR"])
+                for header in ("Dec 20 09:15:30 host shop[7]: ", "2026-12-20T09:15:30.123456+00:00 host shop[7]: "):
+                    with self.subTest(header=header, first=first, text=text):
+                        found = self.read(f"{header}{first}\n{header}{text}\n")
+                        self.assertEqual([e.level for e in found], [first[:4], "ERROR"])
+                with self.subTest(wrapper="journal", first=first, text=text):
+                    self.assertEqual([e.level for e in self.journal(first, text)], [first[:4], "ERROR"])
+
     def test_an_exception_logged_as_information_in_syslog(self):
         """With an exact time it is clear that both were written at once."""
         rows = "INFO Fetch failed, retrying", "java.io.IOException: lost", "\tat a.B.c(B.java:1)"
         entry, = self.read("".join(f"2026-12-20T09:15:30.12345{i}+00:00 host shop[7]: {x}\n"
                                    for i, x in enumerate(rows)))
         self.assertEqual((entry.level, len(entry.extra)), ("INFO", 2))
-        found = self.read("".join(f"Dec 20 09:15:30 host shop[7]: {x}\n" for x in rows))
-        self.assertEqual([e.level for e in found], ["INFO", "ERROR"])
+        for stamp in ("Dec 20 09:15:30", "2026-12-20T09:15:30+0000"):  # no fractions
+            found = self.read("".join(f"{stamp} host shop[7]: {x}\n" for x in rows))
+            self.assertEqual([e.level for e in found], ["INFO", "ERROR"])
 
     def test_the_program_itself_says_it_is_a_warning(self):
         text = "ConnectionError: timed out, retry 1 of 5"
