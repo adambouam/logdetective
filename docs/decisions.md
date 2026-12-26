@@ -28,18 +28,19 @@ file when something is decided; change an entry only when the owner changes thei
 - **grep's prefixes are only understood in the output of a `!grep` command.** Reading them in every log made
   ordinary text such as `user.id:1234567890` an entry of the year 2009, and lost the errors after it.
 - **Of two times in a line the outer one counts,** the one of Docker or syslog, because it is exact or at least the same
-  clock for the whole file. Only in Kubernetes files, compose output and JSON does the inner one win, if it names its
-  zone. What stands behind the second time is read like a line without the first: a test compares all formats.
+  clock for the whole file. Only in Kubernetes files, Docker's own JSON files and JSON behind `docker logs -t` does the
+  inner one win, if it names its zone. What stands behind the second time is read like a line without the first: a test
+  compares all formats.
 - **Nine digits after the second** are how a line of `docker logs -t` is recognised. There, an indented line within a
   second belongs to the entry above, unless it starts with a level.
-- **A crash after a harmless message is an entry of its own** (`_is_crash`): after `INFO`, `DEBUG` or no level, and
-  except for Python's traceback also after `WARN`. Attached to it, the crash would have no level and an outage could
-  vanish, as in 1.12.0. Java exceptions with their package and tracebacks below `WARN` stay attached, because loggers
-  print them there. Only in syslog without fractions of a second is one after `INFO` an error. A crash after a crash
-  is a new one, or a burst of them would be too few errors for a spike. In doubt a false error is better than a lost
-  one.
-- **Not solved:** a crash whose first line stands in a file without any time, as Node prints it with the line of its
-  source on top, or in `docker compose logs` without `-t`, is counted as skipped lines.
+- **A crash after a harmless message is an entry of its own** (`_is_crash`): after `INFO` or `DEBUG`, and except for
+  Python's traceback also after `WARN` or no level. Attached to it, the crash would have no level and an outage could
+  vanish, as in 1.12.0. Java exceptions with their package, and tracebacks below `WARN`, stay attached, because loggers
+  print them there. Only in syslog without fractions of a second is a Java exception after `INFO` an error. A crash
+  after a crash is a new one, or a burst of them would be too few errors for a spike. In doubt a false error is better
+  than a lost one.
+- **Not solved:** a crash in a plain file whose first line does not look like one, as Node prints it with the line of
+  its source on top, and every crash in `docker compose logs` without `-t`, is counted as skipped lines.
 - **Times without a zone are UTC**, and the summary says how many lines that concerned.
 
 ## Finding

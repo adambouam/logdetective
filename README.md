@@ -230,7 +230,8 @@ rest is still analysed), 2 wrong usage or nothing to read.
 - Timestamps: ISO 8601, syslog, Apache/nginx, `10 Mar 2026`, `20.12.2026`, `12/20/2026 9:15 AM`, glog,
   and Unix time. When a file never shows whether `05/06/2026` is May or June, or gives only a time of
   day, the summary says what was assumed.
-- Stack traces are attached to the entry above them.
+- Stack traces are attached to the entry above them. A crash right after a harmless message is an error of
+  its own, unless it looks like a Java exception that the program logged with that message.
 - Lines without a usable timestamp are skipped, counted, and listed by reason.
 
 ## How it ranks suspects
@@ -261,6 +262,9 @@ A high score is a lead to check, not proof.
 - Times without a zone are read as UTC, and so are ambiguous names such as IST or BST. The summary
   says so; `--tz` changes it.
 - A cause that was never logged, or lies before the first log line, cannot be found.
+- Some crashes are only counted as skipped lines, because their first line has no time: in a plain file for
+  example those of Node, which prints a line of its source code first, and every crash in `docker compose logs`
+  without `-t`. `/docker` and `docker compose logs -t` have the times.
 - Masking is best effort. It knows common forms of passwords, tokens, keys, e-mails and IPs.
   Read the text for an AI before you paste it.
 - Speed was about 39,000 lines (4.6 MB) per second on the development machine, so roughly 4 minutes
