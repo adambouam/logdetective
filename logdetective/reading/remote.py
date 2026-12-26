@@ -7,6 +7,7 @@ the script ends what it started. Ending ssh alone would leave a command running 
 
 from __future__ import annotations
 
+import glob
 import io
 import os
 import re
@@ -29,6 +30,7 @@ OPTIONS = ("ConnectTimeout=10", "ServerAliveInterval=5", "ServerAliveCountMax=3"
 BATCH_FILES, BATCH_BYTES = 500, 40_000  # for one tar: all names have to fit into a pipe of 64 KB
 MAX_GREETING = 1 << 20  # bytes that a login may print before our script starts
 MAX_MESSAGES = 200_000
+MAX_CONFIGS, MAX_CONFIG = 100, 1 << 20  # files of the ssh configuration, and characters of each
 _CHANGED = "HOST IDENTIFICATION HAS CHANGED"
 MAX_HEADER = 1 << 20  # bytes of one header of tar, such as a very long name
 _TARGET = re.compile(r"(?!-)[\w.%:@/\[\]-]{1,300}", re.A)
@@ -502,6 +504,59 @@ class AfterMark:
         return self._before[at + len(self._mark):]
 
 
+def ssh_folder() -> Path:
+    return Path.home() / ".ssh"
+
+
+def known_machines() -> list[tuple[str, str]]:
+    """The machines that the user's own ssh configuration names, and where each leads if it says so."""
+    found: dict[str, dict[str, str]] = {}
+    _read_config(ssh_folder() / "config", found, set())
+    machines = []
+    for name, says in found.items():
+        user, host, port = (says.get(key, "") for key in ("user", "hostname", "port"))
+        if user != "git":  # a place for code, where nobody can log in
+            where = f"{user}@{host or name}" if user else host
+            machines.append((name, f"{where or name}:{port}" if port else where))
+    return machines
+
+
+def _read_config(path: Path, found: dict, seen: set) -> None:
+    if path in seen or len(seen) >= MAX_CONFIGS:
+        return
+    seen.add(path)
+    try:
+        if not path.is_file():
+            return
+        with open(path, encoding="utf-8-sig", errors="replace") as file:
+            text = file.read(MAX_CONFIG)
+    except (OSError, ValueError):  # ssh itself will say what is wrong with it
+        return
+    names: list[str] = []
+    for line in text.splitlines():
+        parts = re.match(r"\s*(\w+)(?:\s*=\s*|\s+)(.+)", line)
+        if not parts:
+            continue
+        key, values = parts[1].lower(), [a or b for a, b in re.findall(r'"([^"]*)"|([^\s"]+)', parts[2])]
+        if key == "host":  # patterns such as * or !x are no machines
+            names = [v for v in values if _TARGET.fullmatch(v) and "%" not in v]
+            for name in names:
+                found.setdefault(name, {})
+        elif key == "match":
+            names = []
+        elif key == "include":
+            for value in values:
+                try:
+                    files = sorted(glob.glob(str(ssh_folder() / os.path.expanduser(value))))
+                except (OSError, ValueError):
+                    continue
+                for file in files:
+                    _read_config(Path(file), found, seen)
+        elif key in ("hostname", "user", "port") and values:
+            for name in names:
+                found[name].setdefault(key, values[0])  # as in ssh, the first one counts
+
+
 def _send(process: subprocess.Popen, script: str) -> None:
     data = script.encode("utf-8", "surrogateescape")
     try:
@@ -582,7 +637,7 @@ def _by_hand(target: str) -> str:
 
 def _key_setup(target: str) -> str:
     target = _by_hand(target)
-    keys = sorted((Path.home() / ".ssh").glob("id_*.pub"))
+    keys = sorted(ssh_folder().glob("id_*.pub"))
     if not keys:
         return "Make a key in a normal terminal with ssh-keygen, then try again to see the next step."
     # PowerShell puts an invisible mark in front of the text, and sshd would ignore the key: tr removes it.

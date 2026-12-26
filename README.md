@@ -4,7 +4,7 @@ Finds what caused an outage by reading your log files. It merges all files into 
 spots error spikes, and ranks the new messages that appeared just before each spike.
 
 Everything runs on your computer: no AI, no network calls, and logs are only ever read. The one exception is
-`/remote`, which uses your own `ssh` to reach a machine you name.
+`/remote`, which uses your own `ssh` to reach a machine you name or choose.
 
 ## Install
 
@@ -115,6 +115,7 @@ If the clipboard does not work, for example over SSH, `/copy ai notes.md` saves 
 Type `/remote` in the window. Nothing is installed or written there:
 
 ```
+/remote                                        choose from a list of machines
 /remote me@vm1                                 connect
 /remote me@vm1 /var/log/shop /var/log/*.log    connect and load files, folders or .gz
 /remote me@vm1 journal 2h                      connect and load its system journal
@@ -135,6 +136,8 @@ Type `/remote` in the window. Nothing is installed or written there:
   window shows the commands to set it up. Connect once with `ssh me@vm1` in a normal terminal first.
 - **It needs** `ssh` on your side (Windows 10 and 11 have it) and Linux with `tar` on the other.
 - **Names are better than numbers:** IP addresses are masked, so files of `me@10.0.0.5` show as `<IP>:/var/log/...`.
+- **The list** has the machines that have a name in `~/.ssh/config`, and those you were on since you opened the window.
+  Tab completes them too. logdetective only reads that file, and connects when you choose.
 - **A Docker container** with an SSH server is reached through your own computer and the port it was given with `-p`:
   `/remote root@localhost:2222`. Its name only means something inside Docker.
 - What a command leaves running in the background there ends with that command.

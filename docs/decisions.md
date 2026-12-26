@@ -8,7 +8,8 @@ file when something is decided; change an entry only when the owner changes thei
 - **Algorithms only.** No AI and no network calls, so that logs never leave the computer. The window says so,
   because the input box looks like a chat with an AI.
 - **`/remote` is the one exception to "no network".** The owner wanted to look at a VM without installing anything.
-  It only starts the user's own `ssh`, and only to a machine they typed. `Machine(` is created in one place.
+  It only starts the user's own `ssh`, and only to a machine they typed or chose from the list. `Machine(` is created
+  in one place.
 - **Linux and Windows, no macOS.** The owner's decision.
 - **It must install itself** with one command or a double click, also on servers without internet, Python or root.
 - **It must be useful on VMs over SSH:** no desktop needed, reports can be fetched, the journal can be read.
@@ -67,8 +68,9 @@ The model is Claude Code: full window, input box always at the bottom, buttons t
   the owner found that too long. Now the window steps aside, and logdetective never sees a password. It first tries
   without questions, so the window does not flicker for those who have a key.
 - **On Windows it stays keys only,** since `ssh` there cannot share a connection and would ask for every command.
-  Planned next: a button that sets up a key, only when clicked, because it writes a line on the server. Then a list of
-  the machines in `~/.ssh/config` for `/remote` alone.
+  Planned next: a button that sets up a key, only when clicked, because it writes a line on the server.
+- **`/remote` alone lists machines** from `~/.ssh/config` and from this session. Left out are patterns such as `*`, and
+  entries with `User git`, where nobody can log in. Machines are not remembered after leaving logdetective.
 - **After a lost connection nothing runs on this computer instead.** The next command connects again.
 - **Text is only taken for paths there when all of its words are.** Otherwise a search such as `disk * full` would
   load files. `/scan` takes whatever exists.

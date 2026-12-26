@@ -29,7 +29,7 @@ from logdetective.finding.timeline import Pattern
 from logdetective.output import hints
 from logdetective.output.report import OutputError, check_output, clean
 from logdetective.reading import journal
-from logdetective.reading.remote import Machine
+from logdetective.reading.remote import Machine, known_machines
 from logdetective.reading.timestamps import format_utc, parse_tz
 from logdetective.window import fun, shell
 from logdetective.window.screen import MENU_ROWS, PASTE, STYLE, Menu, Option, Screen, copy_to_clipboard, option
@@ -86,7 +86,7 @@ class Shell:
         self.commands = {c.name: c for c in (
             Command("scan", "PATH", "Load a file, folder or glob", self.cmd_scan),
             Command("journal", "[PERIOD]", "Load the system journal, such as 2h, 7d or boot", self.cmd_journal),
-            Command("remote", "USER@HOST", "Run commands and read logs there; off comes back", self.cmd_remote),
+            Command("remote", "[USER@HOST]", "Run commands and read logs there; off comes back", self.cmd_remote),
             Command("suspects", "", "What probably caused the outage", self.cmd_suspects),
             Command("errors", "", "Most frequent errors", lambda _: self.list_patterns(True)),
             Command("patterns", "", "All message patterns", lambda _: self.list_patterns(False)),
@@ -732,10 +732,36 @@ class Shell:
     def cmd_remote(self, argument: str) -> Menu | None:
         target, _, rest = argument.partition(" ")
         if not target:
-            raise ValueError("Write a machine after /remote, such as /remote me@my-vm, or me@my-vm:2222 for another port"
-                             + (". /remote off comes back to this computer." if self.machine else ""))
+            return self.choose_machine()
         if target.lower() == "off":
             return self.leave_machine()
+        return self.go_to(target, rest.strip())
+
+    def machines(self) -> dict[str, str]:
+        """Those reached in this session, the latest first, then those that ssh knows by name. With where
+        each leads, if that is known."""
+        configured = dict(known_machines())
+        used = [m.target for m in reversed(self._machines) if m.home]
+        return {name: configured.get(name, "") for name in [*used, *configured]}
+
+    def choose_machine(self) -> Menu:
+        here = self.machine.target if self.machine else ""
+
+        def item(name: str, where: str) -> Option:
+            shown = clean(name, 60)
+            where = clean(where, max(4, self.width - len(shown) - 12))
+            return Option([("", shown), ("class:dim", f"  {where}" if where else "")], lambda: self.go_to(name))
+
+        items = [item(name, where) for name, where in self.machines().items() if name != here]
+        back = " /remote off comes back to this computer." if here else ""
+        if not items:
+            raise ValueError("Write a machine after /remote, such as /remote me@my-vm, or me@my-vm:2222 for another "
+                             "port. Machines with a name in ~/.ssh/config are listed here." + back)
+        self.say("Choose a machine, or write another one, such as /remote me@my-vm or me@my-vm:2222." + back)
+        return Menu("Which machine?", items, self.main_buttons() if self.case.loaded else self.home().buttons)
+
+    def go_to(self, target: str, rest: str = "") -> Menu | None:
+        """Connect, and then load what `rest` names there."""
         machine = Machine(target)
         machine.stopped = lambda: self.screen.stop or self.screen.closing
         machine.on_lost = self.screen.app.invalidate
@@ -749,7 +775,6 @@ class Shell:
         self._outdated = True  # earlier menus belong to where we were
         self.say(f"Now on {target}, in {machine.folder}. Commands with ! run there, and paths are read there. "
                  "/remote off comes back.")
-        rest = rest.strip()
         if rest.split(" ")[0] == "journal":
             return self.cmd_journal(rest.removeprefix("journal").strip())
         return self.load_there(rest) if rest else self.home()
@@ -984,7 +1009,8 @@ class ShellCompleter(Completer):
             choices = {"service": shell.case.services, "level": shell.case.levels,
                        "time": lambda: ["spike"],
                        "trace": lambda: shell.case.ids_in([p for p, _ in shell.case.patterns(True)], 8),
-                       "copy": lambda: ["ai"]}
+                       "copy": lambda: ["ai"],
+                       "remote": lambda: [*shell.machines(), *(["off"] if shell.machine else [])]}
             if command.name in choices:
                 if shell.screen.busy:  # a scan is changing the data right now
                     return

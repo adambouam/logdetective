@@ -2,6 +2,11 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
+## Next
+
+- `/remote` alone lists the machines of your `~/.ssh/config` and those you were on since you opened the window, to
+  choose from. Tab completes their names.
+
 ## 1.8.0 (2026-12-26)
 
 - `/remote` needs no preparation on Linux and WSL any more. If the machine is new or wants a password, the window steps

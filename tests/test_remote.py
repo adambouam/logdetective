@@ -15,11 +15,11 @@ from unittest import mock
 
 from logdetective.reading import journal, remote
 from logdetective.reading.reader import LogReader
-from logdetective.reading.remote import AfterMark, Files, Machine, RemoteError
+from logdetective.reading.remote import AfterMark, Files, Machine, RemoteError, known_machines
 from logdetective.window import shell
 from logdetective.window.session import Investigation, Stopped
 from tests.helpers import TempDirTest
-from tests.test_interactive import ENTER, ESC, TAB, SessionTest  # makes the bundled packages importable
+from tests.test_interactive import DOWN, ENTER, ESC, TAB, SessionTest  # makes the bundled packages importable
 
 from logdetective.window.screen import Screen
 
@@ -178,6 +178,45 @@ class Targets(unittest.TestCase):
         self.assertNotIn("BatchMode=yes", popen.call_args[0][0])
         self.assertEqual(popen.call_args[1]["stdin"], subprocess.PIPE)  # so ssh asks on the terminal itself
         self.assertFalse(popen.call_args[1].get("start_new_session"))
+
+
+class KnownMachines(TempDirTest):
+    def names(self, text):
+        self.write(".ssh/config", text)
+        with mock.patch.object(remote, "ssh_folder", lambda: self.dir / ".ssh"):
+            return known_machines()
+
+    def test_names_and_where_they_lead(self):
+        self.assertEqual(self.names("""
+# Host comment
+Host shop db
+    HostName 10.0.0.5
+    User me
+    Port 2222
+host=plain
+Host "quoted" *.example.com !no web-?
+  User x
+Host shop
+  User other
+Match host nothing
+  User nobody
+Host *
+  User everyone
+"""), [("shop", "me@10.0.0.5:2222"), ("db", "me@10.0.0.5:2222"), ("plain", ""), ("quoted", "x@quoted")])
+
+    def test_no_code_hosts_and_nothing_that_is_no_name(self):
+        self.assertEqual(self.names("Host github.com\n User git\nHost -oProxyCommand=x $(id) vm;ls ok\n"), [("ok", "")])
+
+    def test_included_files(self):
+        self.write(".ssh/more/a.conf", "Host a\n")
+        self.write(".ssh/more/b.conf", "Include config\nHost b\n")  # in a circle
+        self.assertEqual(self.names("Include more/*.conf missing\nHost c\n"), [("a", ""), ("b", ""), ("c", "")])
+
+    def test_strange_files(self):
+        for text in ("", "Host", "Host \"", "Include", "Include \0", "\0\xff" * 50, "HostName x\nUser y"):
+            self.assertEqual(self.names(text), [], text)
+        with mock.patch.object(remote, "ssh_folder", lambda: self.dir / "nowhere"):
+            self.assertEqual(known_machines(), [])
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "the stand-in for the other machine needs Linux")
@@ -629,6 +668,28 @@ class InTheWindow(Remote, SessionTest):
         # Once for all commands, and once more for all that is read after leaving.
         self.assertEqual((home / "asked").read_text(), "asked\n" * 2)
         self.ends((home / "link").read_text().strip())  # also when it was not the current machine any more
+
+    def test_a_list_of_machines_to_choose_from(self):
+        for name in ("vm1", "vm2", "off"):
+            self.machine(name)
+        self.write(".ssh/config", "Host vm1\n HostName 10.0.0.5\nHost off\nHost gone\n")
+        self.play("/remote me@vm2", ENTER, "/remote", ENTER, DOWN, DOWN, ENTER, "1", ENTER,
+                  "/remote", ENTER, "/remote off", ENTER, "/remote", ENTER, "3", ENTER)
+        self.assertIn("Which machine?", self.screens[4])
+        self.assertIn("1. vm1  10.0.0.5", self.screens[4])
+        self.assertNotIn("me@vm2\n", self.screens[4].split("Which machine?")[-1])  # we are there
+        self.assertIn("knows no machine named gone", self.screens[7])
+        self.assertIn("1. vm1", self.screens[7])  # still there to choose another one
+        self.assertIn("Now on vm1", self.results)
+        self.assertRegex(self.screens[11].split("Which machine?")[-1], r"\d\. me@vm2")  # used before
+        self.assertIn("Now on off", self.results)  # a machine by that name can be chosen
+
+    def test_tab_completes_machines(self):
+        self.write(".ssh/config", "Host shop-1 shop-2 db\n")
+        self.play("/remote sh", TAB)
+        self.assertIn("/remote shop-", self.screens[-1])
+        self.assertIn("shop-2", self.screens[-1])
+        self.assertNotIn("db", self.screens[-1])
 
     def test_a_machine_with_a_port(self):
         self.machine("vm1:2222")

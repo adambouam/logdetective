@@ -22,6 +22,7 @@ from prompt_toolkit.output import ColorDepth  # noqa: E402
 from prompt_toolkit.output.vt100 import Vt100_Output  # noqa: E402
 from prompt_toolkit.utils import get_cwidth  # noqa: E402
 
+from logdetective.reading import remote  # noqa: E402
 from logdetective.window import fun  # noqa: E402
 from logdetective.demo import generate  # noqa: E402
 from logdetective.window.interactive import Shell  # noqa: E402
@@ -99,6 +100,9 @@ class SessionTest(TempDirTest):
                                                 "LOCALAPPDATA": str(self.dir / "data")})
         settings.start()  # never read or change what the user chose with /fun
         self.addCleanup(settings.stop)
+        ssh = mock.patch.object(remote, "ssh_folder", lambda: self.dir / ".ssh")  # nor which machines they use
+        ssh.start()
+        self.addCleanup(ssh.stop)
         still = mock.patch.object(fun, "MOVES", {"none": []})  # no test may depend on a random move
         still.start()
         self.addCleanup(still.stop)
