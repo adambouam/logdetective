@@ -2,7 +2,7 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
-## Next
+## 1.10.0 (2026-12-26)
 
 - `/docker` loads the logs of Docker containers: choose one from a list, or all of a Compose project at once, and how
   far back. `/docker shop 2h` does it in one line. After `/remote` it reads the containers of that machine.
