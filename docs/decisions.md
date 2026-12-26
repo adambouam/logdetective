@@ -16,6 +16,9 @@ file when something is decided; change an entry only when the owner changes thei
 - **Copy for AI instead of a case file.** The owner doubted the case file would be used, and wanted something to
   paste into an AI chat. It gives raw evidence first and our ranking last, so the assistant can come to its own
   view. logdetective still makes no network calls: the user pastes it. Always masked, at most 30,000 characters.
+- **What goes into it** followed a review by another AI, which missed the end of the spike (where the change was
+  undone), every occurrence of rare messages, and less noise. Requests per minute and durations were left out:
+  logdetective cannot tell which lines are requests.
 - **`/copy` stays** for the last result. `/copy ai` is the same command with an argument, so there is one to remember.
 
 ## Reading

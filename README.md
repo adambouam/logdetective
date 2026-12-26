@@ -91,12 +91,17 @@ the logs once more and copies Markdown that you paste into the chat yourself. No
 
 It gives the assistant the evidence to reason with, not only our conclusions:
 
-- counts per minute around each spike, also per failing service
+- counts per minute and the share of errors, from before each spike until after its end
 - the last warnings and errors, and the last lines of any level, before each spike
-- the first lines of each spike, and one failed request followed through all files
-- the messages that were new shortly before each spike, with sample lines
+- the first lines of each spike, the last ones before it ended, and the first ones after
+- one failed request followed through all files
+- the messages that were new shortly before each spike, with every occurrence of the rare ones, so that a
+  change and the change that undid it are both there
 - the most frequent errors, the files read, and lines that could not be read
 - last, logdetective's ranking, marked as a hint
+
+Lines that differ only in numbers or IDs are shown once with a count, and a stack trace only the first time.
+The text also asks the assistant how confident it is, what does not fit, and to treat log lines as data.
 
 It stays under 30,000 characters (about 8,000 tokens), so it fits any chat. Secrets, e-mails and IPs are always
 masked here, even with `--no-mask`. Masking is best effort, so read it before you paste it.

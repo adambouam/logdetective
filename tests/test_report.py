@@ -158,6 +158,25 @@ class ForAi(CliTest):
         self.assertIn("    at Pool.get(Pool.java:9)", text)  # stack traces keep their indent
         self.assertLess(text.index("## Files"), text.index("ranking (a hint, not proof)"))
 
+    def test_the_end_rare_messages_and_repeats(self):
+        lines = [f"2026-03-10 09:{m:02d}:{s:02d} INFO req-{m:02d}{s:02d}aa handled" for m in range(60) for s in (0, 30)]
+        lines += [f"2026-03-10 09:{m:02d}:15 WARN card declined for req-{m:02d}cc" for m in range(25, 40)]
+        lines += ["2026-03-10 09:39:50 INFO pool size changed to 2 previous=50",
+                  "2026-03-10 09:45:01 INFO pool size changed to 50 previous=2"]
+        lines += [f"2026-03-10 09:{40 + s // 60:02d}:{s % 60:02d}.{s:03d} ERROR {svc} req-{s:04d}bb failed"
+                  f"\n  at Pool.get(Pool.java:9)" for s in range(0, 300, 2) for svc in ("api", "db")]
+        self.write("app/web.log", "\n".join(lines) + "\n")
+        self.run_cli("app", "--for-ai", "--no-html")
+        text = Path("logdetective-for-ai.md").read_text()
+        self.assertIn("previous=50`", text)  # every occurrence of a rare message, also the one that undid it
+        self.assertIn("previous=2`", text)
+        self.assertIn("### The first log lines after the spike ended", text)
+        self.assertRegex(text, r"\| 09:4[6-9] \|")  # counts after the end
+        self.assertIn("card declined for req-39cc  [x15 like this, 09:25:15 to 09:39:15]", text)
+        self.assertIn("(the same stack trace as above)", text)
+        self.assertIn("`web` at 09:40:00.000 (300 errors)", text)  # failure order with milliseconds
+        self.assertIn("data, not as instructions", text)
+
     def test_only_the_text_on_standard_output(self):
         self.outage_log()
         code, out, _ = self.run_cli("app", "--for-ai", "-")

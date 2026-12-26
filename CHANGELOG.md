@@ -10,6 +10,8 @@ What users notice, newest first. Work that is not released yet stands under "Nex
   sends nothing anywhere.
 - `/copy ai FILE.md` saves it as a file, `--for-ai` writes it from the command line, and `--for-ai -` prints only
   that. `--case-file` still works and does the same; `/case` is gone.
+- The text shows how each spike ended, with counts and lines after it, every occurrence of rare new messages, and
+  the order of failure to the millisecond. Repeated lines and stack traces are shown once, with a count.
 
 ## 1.6.0 (2026-12-26)
 

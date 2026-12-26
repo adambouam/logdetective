@@ -1,13 +1,15 @@
 """Raw evidence around each spike, for an AI assistant to reason about.
 
 The timeline keeps only counts and samples, so this reads the logs a second time and keeps a bounded
-number of entries: the last ones before each spike, the first ones of it, and one failed request.
+number of entries: the last ones before each spike, the first ones of it, those around its end, and one
+failed request. Lines that say the same apart from numbers and IDs are kept once, with a count.
 """
 
 from __future__ import annotations
 
 import heapq
 import itertools
+import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
@@ -18,19 +20,70 @@ from logdetective.reading.reader import ERROR_LEVELS, Entry
 
 EXTRA_LINES = 4  # of a stack trace; the top says the most
 BEFORE_MINUTES, AFTER_MINUTES = 10, 20  # rows of counts per minute around the start of a spike
+END_MINUTES = 5  # rows of counts before and after its end
+END_SECONDS = 120  # lines this long before and after the end of a spike
+DISTINCT = 300  # different lines remembered per kind, before the least useful are forgotten
+_VALUE = re.compile(r"[\w.:/-]*\d[\w.:/-]*")  # any word with a digit: "req-4f2a, 2 items" is like "req-9c1e, 6 items"
 _ORDER = itertools.count()  # breaks ties between entries of the same time
+
+
+@dataclass
+class Seen:
+    """One kind of line: the entry to show, how often it came, and when it came first and last."""
+    entry: Entry
+    count: int
+    first: float
+    last: float
 
 
 @dataclass
 class SpikeEvidence:
     spike: Spike
-    before: list[Entry] = field(default_factory=list)  # the last entries before the start, any level
-    warnings: list[Entry] = field(default_factory=list)  # the last warnings and errors before the start
-    during: list[Entry] = field(default_factory=list)  # the first entries from the start on
+    before: list[Seen] = field(default_factory=list)  # the last lines before the start, any level
+    warnings: list[Seen] = field(default_factory=list)  # the last warnings and errors before the start
+    during: list[Seen] = field(default_factory=list)  # the first lines from the start on
+    ending: list[Seen] = field(default_factory=list)  # the last lines before the end
+    after: list[Seen] = field(default_factory=list)  # the first lines after the end
     minutes: dict[int, Counter] = field(default_factory=dict)  # minute -> "all", "errors", "errors:service"
     trace_id: str = ""
     trace: list[Entry] = field(default_factory=list)
     trace_more: int = 0
+
+
+class _Distinct:
+    """The last (or first) different lines of a time range, each with a count. Memory stays bounded:
+    beyond DISTINCT kinds of lines, those furthest from the edge that matters are forgotten."""
+
+    def __init__(self, latest: bool):
+        self.latest = latest
+        self.kinds: dict[str, Seen] = {}
+
+    def add(self, key: str, entry: Entry) -> None:
+        seen = self.kinds.get(key)
+        if seen is None:
+            self.kinds[key] = Seen(_trimmed(entry), 1, entry.ts, entry.ts)
+            if len(self.kinds) > 2 * DISTINCT:  # forget in batches, so this stays cheap
+                keep = sorted(self.kinds.items(), key=lambda item: self._edge(item[1]), reverse=True)[:DISTINCT]
+                self.kinds = dict(keep)
+            return
+        seen.count += 1
+        if (entry.ts > seen.last) if self.latest else (entry.ts < seen.first):
+            seen.entry = _trimmed(entry)
+        seen.first, seen.last = min(seen.first, entry.ts), max(seen.last, entry.ts)
+
+    def _edge(self, seen: Seen) -> float:
+        return seen.last if self.latest else -seen.first
+
+    def result(self, limit: int) -> list[Seen]:
+        chosen = sorted(self.kinds.values(), key=self._edge, reverse=True)[:limit]
+        return sorted(chosen, key=lambda s: (s.entry.ts, s.entry.path, s.entry.line))
+
+
+def _trimmed(entry: Entry) -> Entry:
+    if len(entry.extra) <= EXTRA_LINES:
+        return entry
+    return replace(entry, extra=entry.extra[:EXTRA_LINES],
+                   extra_dropped=entry.extra_dropped + len(entry.extra) - EXTRA_LINES)
 
 
 class _Collector:
@@ -38,51 +91,58 @@ class _Collector:
         self.spike, self.lookback, self.limit = spike, lookback, limit
         self.trace_id = _failed_request(spike)
         self.matches = mentions(self.trace_id) if self.trace_id else None
-        self.first_minute = int(spike.onset // 60) - BEFORE_MINUTES
-        self.last_minute = int(min(spike.end, spike.onset + AFTER_MINUTES * 60) // 60)
+        start, end = int(spike.onset // 60), int(spike.end // 60)
+        self.rows = (start - BEFORE_MINUTES, min(end, start + AFTER_MINUTES), end - END_MINUTES, end + END_MINUTES)
         self.minutes: dict[int, Counter] = {}
-        # Heaps of (key, order, entry); the root is the entry to drop first.
-        self.before: list = []
-        self.warnings: list = []
-        self.during: list = []
-        self.trace: list = []
+        self.before, self.warnings = _Distinct(latest=True), _Distinct(latest=True)
+        self.during, self.ending, self.after = _Distinct(latest=False), _Distinct(latest=True), _Distinct(latest=False)
+        self.trace: list = []  # a heap of (-time, order, entry): the root is the latest, dropped first
         self.trace_seen = 0
 
     def add(self, entry: Entry) -> None:
-        minute = int(entry.ts // 60)
+        ts, spike = entry.ts, self.spike
         error = entry.level in ERROR_LEVELS
-        if self.first_minute <= minute <= self.last_minute:
+        minute = int(ts // 60)
+        first, until, second, last = self.rows
+        if first <= minute <= until or second <= minute <= last:
             counts = self.minutes.setdefault(minute, Counter())
             counts["all"] += 1
             if error:
                 counts["errors"] += 1
                 counts["errors:" + entry.service] += 1
-        onset = self.spike.onset
-        if onset - self.lookback <= entry.ts < onset:
-            self._keep(self.before, entry.ts, entry)
-            if error or entry.level == "WARN":
-                self._keep(self.warnings, entry.ts, entry)
-        elif onset <= entry.ts <= self.spike.end:
-            self._keep(self.during, -entry.ts, entry)
+        if spike.onset - self.lookback <= ts <= spike.end + END_SECONDS:
+            self._keep_line(f"{entry.level}|{entry.service}|{_VALUE.sub('#', entry.message)}", entry, error)
         if self.matches and self.matches(entry):
-            self.trace_seen += 1
-            self._keep(self.trace, -entry.ts, entry)
+            self._keep_trace(entry)
 
-    def _keep(self, heap: list, key: float, entry: Entry) -> None:
-        full = len(heap) >= self.limit
-        if full and key <= heap[0][0]:
-            return
-        if len(entry.extra) > EXTRA_LINES:
-            entry = replace(entry, extra=entry.extra[:EXTRA_LINES],
-                            extra_dropped=entry.extra_dropped + len(entry.extra) - EXTRA_LINES)
-        (heapq.heapreplace if full else heapq.heappush)(heap, (key, next(_ORDER), entry))
+    def _keep_line(self, key: str, entry: Entry, error: bool) -> None:
+        ts, spike = entry.ts, self.spike
+        if ts < spike.onset:
+            self.before.add(key, entry)
+            if error or entry.level == "WARN":
+                self.warnings.add(key, entry)
+        elif ts <= spike.end:
+            self.during.add(key, entry)
+            if ts >= spike.end - END_SECONDS:
+                self.ending.add(key, entry)
+        else:
+            self.after.add(key, entry)
+
+    def _keep_trace(self, entry: Entry) -> None:
+        self.trace_seen += 1
+        item = (-entry.ts, next(_ORDER), _trimmed(entry))
+        if len(self.trace) < self.limit:
+            heapq.heappush(self.trace, item)
+        elif item[0] > self.trace[0][0]:
+            heapq.heapreplace(self.trace, item)
 
     def result(self) -> SpikeEvidence:
-        def in_order(heap):
-            return sorted((e for _, _, e in heap), key=lambda e: (e.ts, e.path, e.line))
-        return SpikeEvidence(self.spike, in_order(self.before), in_order(self.warnings), in_order(self.during),
-                             dict(sorted(self.minutes.items())), self.trace_id, in_order(self.trace),
-                             self.trace_seen - len(self.trace))
+        limit = self.limit
+        trace = sorted((e for _, _, e in self.trace), key=lambda e: (e.ts, e.path, e.line))
+        return SpikeEvidence(self.spike, self.before.result(limit), self.warnings.result(limit),
+                             self.during.result(limit), self.ending.result(limit), self.after.result(limit),
+                             dict(sorted(self.minutes.items())), self.trace_id, trace,
+                             self.trace_seen - len(trace))
 
 
 def _failed_request(spike: Spike) -> str:
@@ -95,7 +155,7 @@ def _failed_request(spike: Spike) -> str:
 
 
 def gather(entries: Iterable[Entry], spikes: list[Spike], lookback: float, limit: int = 30) -> list[SpikeEvidence]:
-    """Read the entries once and keep at most `limit` entries of each kind for each spike."""
+    """Read the entries once and keep at most `limit` different lines of each kind for each spike."""
     collectors = [_Collector(spike, lookback, limit) for spike in spikes]
     if not collectors:
         return []
