@@ -2,7 +2,7 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
-## Next
+## 1.7.0 (2026-12-26)
 
 - **Copy for AI** takes the place of the case file. The button, or `/copy ai`, copies the evidence to paste into a
   chat with an AI assistant: counts per minute, raw log lines before and during each spike, one failed request
@@ -12,6 +12,7 @@ What users notice, newest first. Work that is not released yet stands under "Nex
   that. `--case-file` still works and does the same; `/case` is gone.
 - The text shows how each spike ended, with counts and lines after it, every occurrence of rare new messages, and
   the order of failure to the millisecond. Repeated lines and stack traces are shown once, with a count.
+- `--trace` masks a password whose value stands on the next line, such as `password:` and then the value.
 
 ## 1.6.0 (2026-12-26)
 
