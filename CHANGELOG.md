@@ -2,7 +2,7 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
-## Next
+## 1.8.0 (2026-12-26)
 
 - `/remote` needs no preparation on Linux and WSL any more. If the machine is new or wants a password, the window steps
   aside, `ssh` asks in the normal terminal, and the window comes back. logdetective never sees the password.
