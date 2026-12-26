@@ -126,8 +126,12 @@ Type `/remote` in the window. Nothing is installed or written there:
   (`remote: me@vm1` after `/fun off`). Reports are saved on your own computer.
 - **Loaded logs stay** when you leave or go to another machine, so several servers share one timeline. `/reload`
   and tracing read them again over SSH.
-- **Login:** with a key or an SSH agent, since the window cannot ask for a password. Connect once with `ssh me@vm1`
-  in a normal terminal first, so that your computer knows the machine. Ports and keys belong into `~/.ssh/config`.
+- **Login:** if a machine is new or wants a password, the window steps aside, `ssh` asks its questions in the normal
+  terminal, and the window comes back. logdetective never sees the password. One login lasts until you leave.
+  Reading its logs again after that, or after a lost connection, asks once more. A key or an SSH agent needs no
+  questions. Ports and key files belong into `~/.ssh/config`.
+- **On Windows** you still need a key, because `ssh` there would ask again for every command. If one is missing, the
+  window shows the commands to set it up. Connect once with `ssh me@vm1` in a normal terminal first.
 - **It needs** `ssh` on your side (Windows 10 and 11 have it) and Linux with `tar` on the other.
 - **Names are better than numbers:** IP addresses are masked, so files of `me@10.0.0.5` show as `<IP>:/var/log/...`.
 - What a command leaves running in the background there ends with that command.

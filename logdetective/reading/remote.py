@@ -14,19 +14,22 @@ import secrets
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
 import threading
 import time
 from collections.abc import Iterator
+from pathlib import Path
 
 WINDOWS = os.name == "nt"
-OPTIONS = ("BatchMode=yes", "ConnectTimeout=10", "ServerAliveInterval=5", "ServerAliveCountMax=3", "LogLevel=ERROR",
+OPTIONS = ("ConnectTimeout=10", "ServerAliveInterval=5", "ServerAliveCountMax=3", "LogLevel=ERROR",
            "ControlPersist=no", "RequestTTY=no", "RemoteCommand=none", "ClearAllForwardings=yes")
 BATCH_FILES, BATCH_BYTES = 500, 40_000  # for one tar: all names have to fit into a pipe of 64 KB
 MAX_GREETING = 1 << 20  # bytes that a login may print before our script starts
 MAX_MESSAGES = 200_000
+_CHANGED = "HOST IDENTIFICATION HAS CHANGED"
 MAX_HEADER = 1 << 20  # bytes of one header of tar, such as a very long name
 _TARGET = re.compile(r"(?!-)[\w.%:@/\[\]-]{1,300}", re.A)
 _WILDCARD = re.compile(r"([*?]|\[[\w!^.-]+\])", re.A)
@@ -95,6 +98,12 @@ class RemoteError(ConnectionError):
     """The machine cannot be reached or did not do what was asked. The text is for the user."""
 
 
+class LoginNeeded(RemoteError):
+    """It can be reached, but ssh has a question: is this the right machine, or what is the password?"""
+
+    can_ask = False  # does one answer do for everything that follows?
+
+
 class Machine:
     """Another computer. `folder` is the current folder there."""
 
@@ -108,6 +117,8 @@ class Machine:
         self.clock = 0.0  # seconds its clock is ahead of ours
         self.stopped = lambda: False  # asked again and again: does the user want to stop?
         self.on_lost = lambda: None
+        self.ask = None  # returns a context in which ssh has the terminal for itself
+        self._asks = False  # its login did need the user
         self.mark = f"logdetective-{secrets.token_hex(8)}"
         self._link: Running | None = None
         self._sockets = ""
@@ -119,7 +130,18 @@ class Machine:
         return self._link is not None and self._link.process.poll() is None
 
     def connect(self) -> None:
-        """Log in, and stay logged in. On Linux everything else then shares this connection."""
+        """Log in, and stay logged in. On Linux everything else then shares this connection, so there
+        ssh may ask for a password once. On Windows it would ask again for every command."""
+        try:
+            return self._log_in()
+        except LoginNeeded as problem:
+            if not self.ask or not problem.can_ask:
+                raise
+        with self.ask():
+            self._log_in(asking=True)
+        self._asks = True
+
+    def _log_in(self, asking: bool = False) -> None:
         self.close()
         if not WINDOWS:  # the ssh of Windows cannot share one
             folder = tempfile.mkdtemp(prefix="logdetective-")
@@ -128,13 +150,16 @@ class Machine:
             else:
                 os.rmdir(folder)
         try:
-            link = Running(self, _HELLO.replace("MARK", self.mark), ("ControlMaster=yes",) if self._sockets else ())
+            link = Running(self, _HELLO.replace("MARK", self.mark), ("ControlMaster=yes",) if self._sockets else (),
+                           asking)
             self._link = link  # from here on, close() ends it
             answers = [link.stdout.readline(65536).decode("utf-8", "surrogateescape").rstrip("\n") for _ in range(5)]
             folder, self.home, user, clock, journalctl = answers
             if not folder.startswith("/") or not clock.isdigit():
                 raise RemoteError(f"{self.target} gave no usable answer. It has to be a Linux machine.")
-        except BaseException:
+        except BaseException as problem:
+            if isinstance(problem, LoginNeeded):
+                problem.can_ask = bool(self._sockets)
             self.close()
             raise
         self.folder = self.folder or folder  # stays the same when connecting again
@@ -162,16 +187,17 @@ class Machine:
             shutil.rmtree(self._sockets, ignore_errors=True)
             self._sockets = ""
 
-    def popen(self, options=(), **streams) -> subprocess.Popen:
+    def popen(self, options=(), asking: bool = False, **streams) -> subprocess.Popen:
         ssh = [w.replace('"', "") if WINDOWS else w
                for w in shlex.split(os.environ.get("LOGDETECTIVE_SSH") or "ssh", posix=not WINDOWS)]
-        options = [*OPTIONS, *options]
+        options = [f"BatchMode={'no' if asking else 'yes'}", *OPTIONS, *options]
         if self._sockets:
             options.append(f"ControlPath={self._sockets.replace('%', '%%')}/s")
         command = [*ssh, *(word for o in options for word in ("-o", o)), self.target, "sh"]
-        # In a session of its own, ssh finds no terminal to ask questions on.
+        # In a session of its own, ssh finds no terminal to ask questions on. When it may ask, it opens the
+        # terminal itself. Its input is our pipe, so a password never passes through logdetective.
         flags = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if WINDOWS
-                 else {"start_new_session": True})
+                 else {"start_new_session": not asking})
         try:
             return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **flags, **streams)
         except FileNotFoundError:
@@ -181,6 +207,8 @@ class Machine:
 
     def run(self, body: str) -> Running:
         """Run our own script there, at low priority. Use it in a `with` block."""
+        if self._asks and not self.connected:  # logs are read again after leaving, and only connect() can ask
+            self.connect()
         # Through a variable: the nice of newer systems refuses arguments with bytes that are no UTF-8.
         body = f"export LC_ALL=C SCRIPT={shlex.quote(body)}\nexec nice sh -c 'eval \"$SCRIPT\"'"
         return Running(self, self._wrapped(body, f"printf '\\n%s %s\\n' {self.mark} $code >&2"))
@@ -250,12 +278,12 @@ class Machine:
 class Running:
     """A script that runs on a machine. Leaving the `with` block ends it, there too."""
 
-    def __init__(self, machine: Machine, script: str, options=()):
-        self.machine = machine
+    def __init__(self, machine: Machine, script: str, options=(), asking: bool = False):
+        self.machine, self._asking = machine, asking
         self.watched = threading.Event()  # set when nobody has to watch for Ctrl+C any more
         self._errors = tempfile.TemporaryFile()
         try:
-            self.process = machine.popen(options, stderr=self._errors, bufsize=0)
+            self.process = machine.popen(options, asking, stderr=self._errors, bufsize=0)
         except BaseException:
             self._errors.close()
             raise
@@ -288,9 +316,13 @@ class Running:
             seen += len(line)
         self.process.kill()
         self.process.wait()
-        if self._stopped.is_set():
+        # Ctrl+C at a question reaches ssh itself, often before we notice it.
+        if self._stopped.is_set() or self._asking and self.process.returncode == -signal.SIGINT:
             raise RemoteError("Stopped.")
-        raise RemoteError(_explained(self.machine.target, self._said()))
+        said = self._said()
+        kind = LoginNeeded if re.search(r"ost key verification failed|Permission denied \(", said) and (
+            _CHANGED not in said) else RemoteError
+        raise kind(_explained(self.machine.target, said, self._asking))
 
     def wait(self) -> int | None:
         """The exit code of the script, or None when the connection was lost before its end."""
@@ -512,13 +544,32 @@ def _quoted(word: str, wildcards: bool = True) -> str:
     return start + "".join(part if i % 2 else shlex.quote(part) for i, part in enumerate(parts) if part) or "''"
 
 
-def _explained(target: str, said: str) -> str:
-    """The message of ssh, with what to do about it."""
-    if "ost key verification failed" in said or "HOST IDENTIFICATION HAS CHANGED" in said:
-        return (f"This computer does not know {target} yet, or it has changed. Run this once in a normal terminal "
-                f"and check what it asks: ssh {target}")
-    if "Permission denied" in said:
-        return (f"{target} did not accept your key. The window cannot ask for a password, so set up a key in a "
-                f"normal terminal: ssh-copy-id {target}")
+def _explained(target: str, said: str, asked: bool = False) -> str:
+    """The message of ssh, with what to do about it. `asked` tells whether it could ask the user."""
+    if _CHANGED in said:
+        return (f"{target} is not the machine it was: its key has changed. After a new installation that is normal, "
+                f"otherwise somebody may be in between. For the details, run this in a normal terminal: ssh {target}")
+    if "ost key verification failed" in said:
+        return (f"Not connected, because you did not confirm that this is {target}." if asked else
+                f"This computer does not know {target} yet. Run this once in a normal terminal and check what it "
+                f"asks: ssh {target}")
+    refused = re.search(r"Permission denied \(([^)]*)\)", said)  # with the ways to log in that it offers
+    if refused and not re.search("password|keyboard", refused[1]):
+        return (f"{target} did not accept your key, and it takes no passwords. If you have a key file for it, name "
+                "it in ~/.ssh/config with IdentityFile."
+                + ("" if asked else " If your key has a passphrase, load it with ssh-add first."))
+    if refused:
+        return f"{target} did not accept that login." if asked else (
+            f"{target} did not accept a key, and the window cannot ask for a password here. " + _key_setup(target))
     lines = [line for line in said.splitlines() if line.strip()]
     return f"Cannot connect to {target}: {lines[-1].strip()}" if lines else f"{target} did not answer."
+
+
+def _key_setup(target: str) -> str:
+    keys = sorted((Path.home() / ".ssh").glob("id_*.pub"))
+    if not keys:
+        return "Make a key in a normal terminal with ssh-keygen, then try again to see the next step."
+    # PowerShell puts an invisible mark in front of the text, and sshd would ignore the key: tr removes it.
+    copy = (f'type "{keys[0]}" | ssh {target} "umask 077; mkdir -p .ssh; '
+            "tr -cd '\\12\\40-\\176' >> .ssh/authorized_keys\"" if WINDOWS else f"ssh-copy-id {target}")
+    return f"To add your key there, run this once in a normal terminal: {copy}"

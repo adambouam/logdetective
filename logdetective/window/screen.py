@@ -17,10 +17,12 @@ import subprocess
 import threading
 import time
 from bisect import bisect_right
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
-from prompt_toolkit.application import Application
+from prompt_toolkit.application import Application, in_terminal
+from prompt_toolkit.application.current import set_app
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.key_binding import KeyBindings
@@ -38,7 +40,12 @@ from prompt_toolkit.utils import get_cwidth
 from logdetective.output.hints import over_ssh
 from logdetective.output.report import clean
 from logdetective.window import fun
-from logdetective.window.session import Line
+from logdetective.window.session import Line, Stopped
+
+try:
+    import termios
+except ImportError:  # Windows
+    termios = None
 
 STYLE = Style.from_dict({
     "strong": "bold", "dim": "ansibrightblack", "good": "ansigreen", "warn": "ansiyellow",
@@ -333,6 +340,42 @@ class Screen:
 
     def close(self) -> None:
         self.in_window_thread(self._exit)
+
+    @contextmanager
+    def step_aside(self, note: str) -> Iterator[None]:
+        """Leave the terminal to another program, which asks the user something, and come back."""
+        away, returned, done = threading.Event(), threading.Event(), asyncio.Event()
+
+        async def leave():
+            try:
+                with set_app(self.app):  # this was started from a thread that does not know it
+                    async with in_terminal():
+                        away.set()
+                        await done.wait()
+            finally:
+                returned.set()
+
+        self.in_window_thread(lambda: self.app.create_background_task(leave()))
+        while not away.wait(0.1):
+            if self.closing:
+                raise Stopped
+        self.output.write(f"{note}\n")
+        self.output.flush()
+        modes = self._terminal_modes()
+        try:
+            yield
+        finally:
+            if modes:  # a program that was ended at its question leaves the terminal without echo
+                termios.tcsetattr(self.app.input.fileno(), termios.TCSAFLUSH, modes)
+            self.in_window_thread(done.set)
+            while not returned.wait(0.1) and not self.closing:
+                pass
+
+    def _terminal_modes(self) -> list | None:
+        try:
+            return termios.tcgetattr(self.app.input.fileno()) if termios else None
+        except (termios.error, OSError, NotImplementedError):  # not a terminal
+            return None
 
     def terminal_clipboard(self, text: str) -> None:
         """Ask the terminal itself to fill the clipboard (OSC 52); works over SSH too."""

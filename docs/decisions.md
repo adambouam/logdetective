@@ -63,7 +63,12 @@ The model is Claude Code: full window, input box always at the bottom, buttons t
 - **The sign sits in the edge of the input box:** always visible, also during a scan, and nothing moves for it. A
   satellite with fun, plain `remote:` without. The history names the machine for each `!` command.
 - **The installation on servers stays,** for logs too large for the network and for `sudo`.
-- **Keys only.** The window has no way to ask for a password safely. That would be a larger piece of work.
+- **`ssh` asks its own questions.** It used to be keys only, but setting one up took up to three failed attempts, and
+  the owner found that too long. Now the window steps aside, and logdetective never sees a password. It first tries
+  without questions, so the window does not flicker for those who have a key.
+- **On Windows it stays keys only,** since `ssh` there cannot share a connection and would ask for every command.
+  Planned next: a button that sets up a key, only when clicked, because it writes a line on the server. Then a list of
+  the machines in `~/.ssh/config` for `/remote` alone.
 - **After a lost connection nothing runs on this computer instead.** The next command connects again.
 - **Text is only taken for paths there when all of its words are.** Otherwise a search such as `disk * full` would
   load files. `/scan` takes whatever exists.
@@ -100,7 +105,8 @@ The model is Claude Code: full window, input box always at the bottom, buttons t
   and name it here if agents should know it before they start.
 - Never tried for real: `!sudo ...`. `/remote` was tried with a real SSH server on the same computer, from Linux and
   Windows, and from Linux with Alpine and its busybox in a sandbox and as root in a Docker container with Ubuntu.
-  Not yet tried: a VM elsewhere, or a slow line.
+  The login with a password was tried from Linux with such a container, and the command that adds a key from cmd and
+  PowerShell on Windows. Not yet tried: a VM elsewhere, a slow line, a key with a passphrase, or a second factor.
 
 ## Ideas, not decided
 

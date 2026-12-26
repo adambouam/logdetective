@@ -72,6 +72,8 @@ own reference to the machine, so they can be read again after leaving.
   the command and all it started. Ending `ssh` alone leaves commands running over there.
 - Files arrive as one stream of `tar`, which is read and never unpacked. A cut-off stream can look complete, so only
   the mark at the end of the error output proves that all of it came.
+- `Machine.connect()` first logs in with `BatchMode`, so `ssh` cannot ask. If a person is needed, `Screen.step_aside`
+  gives the terminal to a second attempt. `ssh` opens `/dev/tty` itself; its input is still our pipe.
 - On Linux one connection is shared by all commands. The `ssh` of Windows cannot do that and logs in each time.
 - A hanging connection must not hang the window: `Running` looks for Ctrl+C itself while it waits.
 

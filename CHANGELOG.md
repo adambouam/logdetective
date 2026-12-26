@@ -2,6 +2,13 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
+## Next
+
+- `/remote` needs no preparation on Linux and WSL any more. If the machine is new or wants a password, the window steps
+  aside, `ssh` asks in the normal terminal, and the window comes back. logdetective never sees the password.
+- When a login fails, the message fits the reason: a machine that takes only keys, one whose identity has changed, or
+  a missing key. On Windows it no longer suggests `ssh-copy-id`, which does not exist there.
+
 ## 1.7.1 (2026-12-26)
 
 - In the input box, the `!` of a shell command now takes the place of the `❯` instead of standing behind it.

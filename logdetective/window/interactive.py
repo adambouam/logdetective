@@ -76,7 +76,7 @@ class Shell:
         self._last_folder = ""  # where '!cd -' goes
         self.machine: Machine | None = None  # where commands run and paths are, or None for this computer
         self._here_is_root = shell.is_root()  # worth knowing before running a shell command
-        self._connecting: Machine | None = None
+        self._machines: list[Machine] = []  # all of this session: logs are read again after leaving one
         self._root_allowed = False
         self._root_question: Menu | None = None  # belongs to one command, so it is asked and forgotten
         self.typed_commands: set[str] = set()  # they may be repeated from the history
@@ -132,8 +132,8 @@ class Shell:
             self.screen.events.put(("quit", None))
             worker.join(timeout=3)
             shell.stop_all()
-            if self.machine:
-                self.machine.close()
+            for machine in self._machines:
+                machine.close()
             sys.setswitchinterval(interval)
             for number, handler in signals.items():
                 signal.signal(number, handler)
@@ -154,7 +154,7 @@ class Shell:
                 self.screen.close()
                 return
             shell.stop_all()  # the terminal is gone, so there is no window to close
-            for machine in filter(None, (self.machine, self._connecting)):
+            for machine in self._machines:
                 machine.close()
             signal.signal(number, signal.SIG_DFL)
             os.kill(os.getpid(), number)
@@ -739,6 +739,9 @@ class Shell:
         machine = Machine(target)
         machine.stopped = lambda: self.screen.stop or self.screen.closing
         machine.on_lost = self.screen.app.invalidate
+        machine.ask = lambda: self.screen.step_aside(
+            f"Connecting to {clean(target, 60)}. The questions come from ssh, and logdetective does not see your "
+            "answers.\nIf it asks for a password again, the last one was wrong. Ctrl+C goes back.\n")
         self._connect(machine)
         if self.machine:
             self.machine.close()
@@ -752,13 +755,11 @@ class Shell:
         return self.load_there(rest) if rest else self.home()
 
     def _connect(self, machine: Machine) -> None:
-        self._connecting = machine
-        try:
-            with self._scanning(fun.CONNECTING):
-                self._show_progress(f"{clean(machine.target, 60)} (Ctrl+C stops)", fun.CONNECTING)
-                machine.connect()
-        finally:
-            self._connecting = None
+        if machine not in self._machines:
+            self._machines.append(machine)
+        with self._scanning(fun.CONNECTING):
+            self._show_progress(f"{clean(machine.target, 60)} (Ctrl+C stops)", fun.CONNECTING)
+            machine.connect()
 
     def reconnect(self) -> None:
         """Before anything is done there: a lost connection gets a second chance."""

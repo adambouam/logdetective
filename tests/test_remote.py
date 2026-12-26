@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import unittest
@@ -18,17 +19,25 @@ from logdetective.reading.remote import AfterMark, Files, Machine, RemoteError
 from logdetective.window import shell
 from logdetective.window.session import Investigation, Stopped
 from tests.helpers import TempDirTest
-from tests.test_interactive import ENTER, ESC, TAB, SessionTest
+from tests.test_interactive import ENTER, ESC, TAB, SessionTest  # makes the bundled packages importable
+
+from logdetective.window.screen import Screen
 
 LOG = "2026-03-10 09:00:00 INFO start\n2026-03-10 09:00:01 ERROR disk full\n"
 FAKE_SSH = r'''#!/bin/sh
 while [ "$1" = -o ]; do
-    case $2 in ControlMaster=yes) link=yes ;; esac
+    case $2 in ControlMaster=yes) link=yes ;; BatchMode=no) asks=yes ;; esac
     shift 2
 done
 home="FOLDER/${1##*@}"; shift
 [ -d "$home" ] || { echo "ssh: Could not resolve hostname" >&2; exit 255; }
 [ ! -f "$home/refuse" ] || { cat "$home/refuse" >&2; exit 255; }
+if [ -f "$home/password" ]; then  # only a login that may ask gets in, and what shares its connection
+    if [ -n "$asks" ]; then echo asked >> "$home/asked"; cat "$home/password" >&2; [ ! -s "$home/password" ] || exit 255
+    elif [ -n "$link" ] || ! kill -0 "$(cat "$home/link")" 2>/dev/null; then
+        echo "me@vm: Permission denied (publickey,password)." >&2; exit 255
+    fi
+fi
 [ -z "$link" ] || echo $$ > "$home/link"
 echo "Welcome to this machine!"
 [ -n "$link" ] || [ ! -f "$home/slow" ] || sleep 0.4
@@ -106,9 +115,30 @@ class Targets(unittest.TestCase):
     def test_messages_say_what_to_do(self):
         for said, expected in (("Host key verification failed.", "ssh me@vm1"),
                                ("x\nno route to host\n", "no route to host"),
-                               ("me@vm1: Permission denied (publickey).", "ssh-copy-id me@vm1"),
+                               ("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.",
+                                "not the machine it was"),
+                               ("me@vm1: Permission denied (publickey).", "IdentityFile"),
                                ("", "did not answer")):
             self.assertIn(expected, remote._explained("me@vm1", said))
+
+    def test_how_to_set_up_a_key(self):
+        refused = "me@vm1: Permission denied (publickey,password)."
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(remote.Path, "home", lambda: Path(home)):
+            for windows in (False, True):
+                with mock.patch.object(remote, "WINDOWS", windows):
+                    self.assertIn("ssh-keygen", remote._explained("me@vm1", refused))  # there is none yet
+            (Path(home) / ".ssh").mkdir()
+            (Path(home) / ".ssh/id_ed25519.pub").touch()
+            with mock.patch.object(remote, "WINDOWS", False):
+                self.assertIn("ssh-copy-id me@vm1", remote._explained("me@vm1", refused))
+            with mock.patch.object(remote, "WINDOWS", True):  # it has no ssh-copy-id
+                said = remote._explained("me@vm1", refused)
+            self.assertIn("id_ed25519.pub\" | ssh me@vm1", said)
+            self.assertIn("tr -cd '\\12\\40-\\176' >>", said)  # without the mark that PowerShell adds
+            self.assertNotIn("ssh-copy-id", said)
+            self.assertNotIn("ssh-keygen", said)
+        wrong = "Permission denied, please try again.\n" * 2 + refused
+        self.assertIn("did not accept that login", remote._explained("me@vm1", wrong, asked=True))
 
     def test_a_missing_ssh_is_explained(self):
         with mock.patch.dict(os.environ, {"LOGDETECTIVE_SSH": "no-such-ssh"}):
@@ -124,6 +154,14 @@ class Targets(unittest.TestCase):
         command = popen.call_args[0][0]
         self.assertIn("BatchMode=yes", command)
         self.assertEqual(command[-2:], ["vm1", "sh"])
+
+    def test_ssh_may_ask_on_the_terminal_but_not_through_us(self):
+        with mock.patch.object(subprocess, "Popen") as popen:
+            Machine("vm1").popen(asking=True)
+        self.assertIn("BatchMode=no", popen.call_args[0][0])
+        self.assertNotIn("BatchMode=yes", popen.call_args[0][0])
+        self.assertEqual(popen.call_args[1]["stdin"], subprocess.PIPE)  # so ssh asks on the terminal itself
+        self.assertFalse(popen.call_args[1].get("start_new_session"))
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "the stand-in for the other machine needs Linux")
@@ -456,7 +494,7 @@ class InTheWindow(Remote, SessionTest):
                          "/remote me@nobody", ENTER,
                          "/remote off", ENTER, "/remote me@vm1", ENTER, "/remote me@vm2", ENTER, "!pwd", ENTER,
                          "nowhere", ENTER, "./mine.log", ENTER, "!cd nowhere", ENTER)
-        for expected in ("Write a machine after /remote", "is not a machine", "ssh-copy-id me@vm2",
+        for expected in ("Write a machine after /remote", "is not a machine", "me@vm2 did not accept your key",
                          "Cannot connect to me@nobody",
                          "You are on this computer already", "Nothing found on me@vm1 at: nowhere",
                          "It is on this computer: type /remote off first"):
@@ -562,6 +600,29 @@ class InTheWindow(Remote, SessionTest):
         self.assertNotIn("\none", self.screens[4])
         self.assertIn("\none", self.results)
         self.assertIn("\ntwo", self.results)
+
+    def test_ssh_asks_for_a_password_and_the_window_comes_back(self):
+        home = self.machine("vm1")
+        (home / "password").touch()
+        self.play("/remote me@vm1 logs", ENTER, "!pwd", ENTER, "/remote off", ENTER, "/trace disk", ENTER,
+                  "/trace disk", ENTER)
+        self.assertIn("Now on me@vm1", self.results)
+        self.assertIn("Read 2 entries from 1 source", self.results)
+        self.assertIn(f"\n{home}", self.results)
+        self.assertNotIn("could not be read", self.results)
+        # Once for all commands, and once more for all that is read after leaving.
+        self.assertEqual((home / "asked").read_text(), "asked\n" * 2)
+        self.ends((home / "link").read_text().strip())  # also when it was not the current machine any more
+
+    def test_a_wrong_password_and_a_key_that_works(self):
+        home = self.machine("vm1")
+        (home / "password").write_text("me@vm1: Permission denied (publickey,password).\n")
+        self.machine("vm2")
+        with mock.patch.object(Screen, "step_aside", autospec=True, side_effect=Screen.step_aside) as aside:
+            self.play("/remote me@vm1", ENTER, "/remote me@vm2", ENTER)
+            self.assertEqual(aside.call_count, 1)  # not for the second one: its key works
+        self.assertIn("me@vm1 did not accept", self.results)
+        self.assertIn("Now on me@vm2", self.results)
 
     def test_tab_offers_no_files_of_this_computer(self):
         self.machine("vm1")
