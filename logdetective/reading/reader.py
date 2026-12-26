@@ -85,6 +85,10 @@ _SYSLOG = re.compile(r"\s(\S+) ([\w./@-]+)(\[\d+\])?: ?")
 _RFC5424 = re.compile(r"\s(\S+) (\S+) (\S+) (\S+) (?:-|\[.*?\])\s?")
 _PRI = re.compile(r"<(\d{1,3})>(1 )?")
 _JOURNAL_NOTE = re.compile(r"-- (?:Logs begin|Journal begins|Boot |Reboot|No entries)")
+_NANO_ZONES = ("Z", "+", "-")
+_PADDED_LEVEL = re.compile(r"\s{1,8}[\[(]?(?:" + _UPPER + r")\b")  # "  WARN x" is no part of the entry above
+_OWN_TIME = re.compile(r"(?:(?:time|ts|t)=)?[\[(\"'<]?(?:[A-Z], \[)?\d{4}[-/]\d\d[-/]\d\d[T ]\d\d:\d\d"
+                       r"|[IWEF]\d{4} \d\d:\d\d:\d\d\.\d")  # the second is glog, as of Kubernetes
 _STAMPED_TRACE = re.compile(r"\s+(?:at \S|File \"|\.\.\. \d+ (?:more|common))|Traceback \(most|Caused by:"
                             r"|[\w$]+(?:\.[\w$]+)+(?:Exception|Error)\b:")
 _SEVERITY = ("UNKNOWN", "DEBUG", "INFO", "WARN", "ERROR", "FATAL")
@@ -695,13 +699,7 @@ def _parse(line: str, times: TimeParser, service: str, current: Entry | None):
     if found is None:
         if line.startswith("<Event"):
             return _from_windows(line, times, service)
-        second = _JUL_SECOND.match(line) if current and not current.extra else None
-        head = _JUL_FIRST.match(current.raw) if second else None
-        if head:
-            level = {"CONFIG": "INFO", "FINER": "DEBUG", "FINEST": "DEBUG"}.get(second[1]) or _LEVEL_NAMES[second[1]]
-            current.level = level
-            current.message = f"{head['logger'].rsplit('.', 1)[-1]}: {cut(second[2], MAX_TEXT)}"
-            current.raw = cut(f"{current.raw} {line}", MAX_TEXT)
+        if _joined(line, current):
             return JOINED
         if _TRACE_LINE.match(line) or (current and current.extra and _ends_trace(line, current)):
             return None if current else "stack trace without an entry"
@@ -713,7 +711,55 @@ def _parse(line: str, times: TimeParser, service: str, current: Entry | None):
     if cri:
         body = rest[cri.end():]
         return _from_container(body, line, ts, times, service, current)
+    if start == 0 and line[10] == "T" and line[19:20] == "." and line[29:30] in _NANO_ZONES and line[20:29].isdigit():
+        return _from_docker(rest[1:], line, ts, times, service, current)
+    if is_syslog:
+        entry = _from_program_in_syslog(rest, line, ts, times, current)
+        if entry:
+            return entry
     return _from_text(prefix, rest, line, ts, service, glog, is_syslog)
+
+
+def _from_docker(body: str, line: str, ts: float, times: TimeParser, service: str, current: Entry | None):
+    """A line of docker logs -t or kubectl logs --timestamps: a time with nine digits, and what the
+    program wrote. Or of a program with such times of its own."""
+    if not body or body.isspace():
+        return JOINED if current else "empty line"
+    above = current if current and abs(ts - current.ts) < 1 and not _PADDED_LEVEL.match(body) else None
+    entry = _from_container(body, line, ts, times, service, above)
+    if isinstance(entry, Entry):
+        entry.ts, entry.raw = ts, cut(line, MAX_TEXT)
+    return entry
+
+
+def _from_program_in_syslog(rest: str, line: str, ts: float, times: TimeParser, current: Entry | None):
+    """What a program wrote with its own time, or as JSON, behind the header of syslog. None for all else."""
+    header = _SYSLOG.match(rest)
+    if not header:
+        return None
+    body, service = rest[header.end():], header[2].rsplit("/", 1)[-1]
+    if (current and current.service == service and 0 <= ts - current.ts <= 1 and _STAMPED_TRACE.match(body)
+            and not _EXCEPTION.match(body)):  # that may be a message of its own
+        return Attached(body)
+    if not (_OWN_TIME.match(body) or body.startswith("{") and body.endswith("}")):
+        return None
+    entry = _from_container(body, line, ts, times, service, None)
+    if isinstance(entry, Entry):
+        entry.ts, entry.raw = ts, cut(line, MAX_TEXT)  # one clock for all programs in the file
+    return entry
+
+
+def _joined(line: str, current: Entry | None) -> bool:
+    """The second line of java.util.logging: takes the level and the message to the entry above."""
+    second = _JUL_SECOND.match(line) if current and not current.extra else None
+    # Docker's time may stand before the first line
+    head = (_JUL_FIRST.match(current.raw) or _JUL_FIRST.match(current.raw.partition(" ")[2])) if second else None
+    if not head:
+        return False
+    current.level = {"CONFIG": "INFO", "FINER": "DEBUG", "FINEST": "DEBUG"}.get(second[1]) or _LEVEL_NAMES[second[1]]
+    current.message = f"{head['logger'].rsplit('.', 1)[-1]}: {cut(second[2], MAX_TEXT)}"
+    current.raw = cut(f"{current.raw} {line}", MAX_TEXT)
+    return True
 
 
 def _ends_trace(line: str, current: Entry) -> bool:
@@ -734,7 +780,7 @@ def _from_text(prefix: str, rest: str, line: str, ts: float, service: str,
             prefix, rest = "", rest[ruby.end():]
     if prefix and _REDIS.fullmatch(prefix) and rest[1:2] in ".-*#":
         level = {".": "DEBUG", "-": "DEBUG", "*": "INFO"}.get(rest[1]) or (
-            "ERROR" if _BAD_WORDS.search(rest) else "WARN")
+            "ERROR" if _BAD_WORDS.search(rest) and not rest.startswith(" # WARNING") else "WARN")
         prefix, rest = "", rest[2:]
     rest = rest.lstrip("])\"'>")
     pri = _PRI.match(prefix) if prefix else None
@@ -849,13 +895,18 @@ def _from_container(body: str, line: str, ts: float | None, times, service, curr
             data = None
         if isinstance(data, dict):
             return _from_json(data, line, times, service, current, ts)
-    if current and _TRACE_LINE.match(body):
+    if _joined(body, current):
+        return JOINED
+    if current and (_TRACE_LINE.match(body) or current.extra and _ends_trace(body, current)):
         return Attached(body)
-    inner = times.find(body)
+    clock = times if ts is None else times.inside
+    assumed = clock.assumed
+    inner = clock.find(body)
     if inner:
         if current and inner[1] == 0 and _STAMPED_TRACE.match(body[inner[2] + 1:]):
             return Attached(body[inner[2] + 1:])
-        return _from_text(body[:inner[1]], body[inner[2]:], body, inner[0], service, *inner[3:])
+        when = inner[0] if ts is None or clock.assumed == assumed else ts  # better the wrapper's than a guess
+        return _from_text(body[:inner[1]], body[inner[2]:], body, when, service, *inner[3:])
     if ts is None:
         return "no timestamp"
     return _from_text("", " " + body, line, ts, service)

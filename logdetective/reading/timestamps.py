@@ -79,6 +79,20 @@ class TimeParser:
         self.unclear_dates = 0  # such as 05/06/2026
         self._month_first: bool | None = None  # known once a date such as 12/20/2026 was seen
         self._last_clock = 0.0
+        self._inside: TimeParser | None = None
+
+    @property
+    def inside(self) -> TimeParser:
+        """For the second time in lines that Docker or syslog put one in front of. What it has to assume
+        does not count, because the first time is known."""
+        if self._inside is None:
+            self._inside = TimeParser(self.tz, self.mtime)
+        return self._inside
+
+    @property
+    def assumed(self) -> int:
+        """How many times were not complete: without a zone, or with only a time of day."""
+        return self.assumed_zone + self.assumed_date
 
     def find(self, line: str):
         """Return (epoch, start, end, glog_level, is_syslog) for the line's own time, or None."""

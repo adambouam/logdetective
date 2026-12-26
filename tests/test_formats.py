@@ -2,6 +2,7 @@
 
 import json
 import os
+import random
 import tempfile
 import time
 import unittest
@@ -11,6 +12,7 @@ from pathlib import Path
 from logdetective.finding.analysis import analyse
 from logdetective.reading.reader import LogReader
 from logdetective.finding.timeline import Timeline
+from tests.generate_logs import FORMATS, story
 
 WHEN = datetime(2026, 12, 20, 9, 15, 30, tzinfo=timezone.utc).timestamp()
 FAILED = "Payment 7 failed"
@@ -131,6 +133,96 @@ class SeveralLines(Case):
         error = "java.lang.IllegalStateException: bad state"
         entries = self.read("\n".join([row(0, "6", "all fine"), row(100, "3", error), row(200, "3", error)]))
         self.assertEqual([e.level for e in entries], ["INFO", "ERROR", "ERROR"])
+
+
+class TwoTimestamps(Case):
+    """The time that Docker or syslog puts in front of a line that has its own."""
+
+    def docker(self, *rows, first=0.0):
+        """What docker logs -t prints. A row is a text, or (seconds later, text)."""
+        lines = []
+        for i, row in enumerate(rows):
+            later, text = row if isinstance(row, tuple) else (first + i / 1000, row)
+            at = datetime.fromtimestamp(WHEN + later, timezone.utc)
+            lines.append(f"{at:%Y-%m-%dT%H:%M:%S}.{at.microsecond:06d}123Z {text}\n")
+        return self.read("".join(lines))
+
+    def test_every_format_reads_the_same_behind_the_time_of_docker(self):
+        for name, form in FORMATS.items():
+            if name in ("windows-event.xml", "kubernetes-cri.log", "docker-compose.log", "docker.json"):
+                continue  # no program in a container writes these
+            random.seed(3)
+            some = story()[::40]
+            with self.subTest(name):
+                plain = self.read("\n".join(map(form, some)))
+                if name in ("iis-w3c.log", "csv.csv", "tab-separated.tsv"):
+                    self.assertTrue(plain)  # no header here, so there is little to compare
+                wrapped = self.docker(*[((e.at - some[0].at).total_seconds(), row)
+                                        for e in some for row in form(e).split("\n")])
+                self.assertEqual([(e.level, e.message, len(e.extra)) for e in wrapped],
+                                 [(e.level, e.message, len(e.extra)) for e in plain])
+
+    def test_real_programs(self):
+        spring = ("2026-12-20T09:15:30.624Z  WARN 1 --- [shop] [ntainer#0-0-C-1] o.a.k.c.NetworkClient    "
+                  "                : Node 7 disconnected.")
+        for text, level, message in (
+                (spring, "WARN", "NetworkClient: Node 7 disconnected."),
+                ("[2026-12-20 09:15:30,211] INFO [GroupCoordinator 1]: Elected for partition 14 "
+                 "(kafka.GroupCoordinator)", "INFO", "GroupCoordinator: Elected for partition 14"),
+                ("1:C 20 Dec 2026 09:15:30.472 # WARNING Memory overcommit must be enabled! Saving may fail", "WARN",
+                 "Memory overcommit must be enabled! Saving may fail"),
+                ("1:M 20 Dec 2026 09:15:30.399 * Server initialized", "INFO", "Server initialized"),
+                ("2026/12/20 09:15:30 [notice] 1#1: worker process 33 exited", "INFO", "1#1: worker process 33 exited")):
+            entry, = self.docker(text)
+            self.assertEqual((entry.level, entry.message), (level, message))
+            self.assertEqual(entry.raw, f"2026-12-20T09:15:30.000000123Z {text}")  # as it stands in the file
+        entry, = self.docker('10.0.0.9 - - [20/Dec/2026:09:15:30 +0000] "GET /ws HTTP/1.1" 502 559 "-" "x"')
+        self.assertEqual(entry.level, "ERROR")
+        self.assertNotIn("Dec", entry.message)
+
+    def test_a_printed_configuration_belongs_to_its_message(self):
+        found = self.docker("[2026-12-20 09:15:30,000] INFO KafkaConfig values: ", "\tlog.dirs = /x", "\tssl = null", "",
+                            "  WARN padded", "INFO plain", (5, "\tmuch later"))
+        self.assertEqual([(e.level, e.message, len(e.extra)) for e in found], [
+            ("INFO", "KafkaConfig values", 2), ("WARN", "padded", 0), ("INFO", "plain", 0),
+            ("UNKNOWN", "much later", 0)])
+
+    def test_the_time_of_the_container_is_exact(self):
+        """A program in another zone that does not name it: only the outer time can be trusted."""
+        inner = "2026-12-20 14:45:30,000 ERROR no disk"
+        stamp = "2026-12-20T09:15:30.000000000Z"
+        for line in (f"{stamp} {inner}", f"{stamp} stdout F {inner}",
+                     json.dumps({"log": inner + "\n", "stream": "stdout", "time": stamp})):
+            entry, = self.read(line + "\n")
+            self.assertEqual((entry.ts, entry.message), (WHEN, "no disk"))
+            self.assertEqual((self.stats.assumed_zone, self.stats.assumed_date), (0, 0))
+
+    def test_ordinary_lines_with_nine_digits(self):
+        stamp = "2026-12-20T09:15:30.123456789Z"
+        found = self.read(f"{stamp} INFO one\n{stamp}  INFO two\n{stamp} ERROR retry at 2026-12-20 10:00:00 failed\n")
+        self.assertEqual([(e.level, e.message) for e in found], [
+            ("INFO", "one"), ("INFO", "two"), ("ERROR", "retry at 2026-12-20 10:00:00 failed")])
+
+    def test_syslog_with_a_second_time(self):
+        found = self.read("Dec 20 09:15:30 host shop[7]: 2026-12-20 10:15:30,123 ERROR [main] com.shop.Pay - No disk\n"
+                          "Dec 20 09:15:30 host shop[7]: \tat com.shop.Pay.run(Pay.java:7)\n"
+                          "Dec 20 09:15:30 host cron[8]: \tat x.Y.z(Y.java:1)\n"
+                          "Dec 20 09:15:31 host cron[8]: backup of 2026-12-20 10:15:30 done\n")
+        self.assertEqual([(e.ts - WHEN, e.level, e.service, e.message, len(e.extra)) for e in found], [
+            (0, "ERROR", "shop", "Pay: No disk", 1), (0, found[1].level, "cron", found[1].message, 0),
+            (1, "UNKNOWN", "cron", "backup of 2026-12-20 10:15:30 done", 0)])
+
+    def test_programs_with_their_own_time_in_syslog(self):
+        for text, level, message in (
+                ('time="2026-12-20T09:15:30.1Z" level=error msg="No disk"', "ERROR", "No disk"),
+                ("E1220 09:15:30.123456       1 pay.go:12] No disk", "ERROR", "1 pay.go:12] No disk"),
+                ('{"time":"2026-12-20T10:15:30Z","level":"error","msg":"No disk"}', "ERROR", "No disk"),
+                ("java.io.IOException: error 7", "ERROR", "java.io.IOException: error 7")):  # not part of the first
+            row = f"Dec 20 09:15:30 host shop[7]: {text}\n"
+            for entry in self.read(row + row):
+                self.assertEqual((entry.ts, entry.level, entry.service, entry.message), (WHEN, level, "shop", message))
+                self.assertEqual(entry.raw, row.strip())
+            self.assertEqual(self.stats.entries, 2)
 
 
 class Hostile(Case):

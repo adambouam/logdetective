@@ -27,6 +27,11 @@ file when something is decided; change an entry only when the owner changes thei
 - **Lines are never dropped silently.** Skipped lines are counted and listed by reason.
 - **grep's prefixes are only understood in the output of a `!grep` command.** Reading them in every log made
   ordinary text such as `user.id:1234567890` an entry of the year 2009, and lost the errors after it.
+- **Of two times in a line the outer one counts,** the one of Docker or syslog, because it is exact or at least the same
+  clock for the whole file. Only in Kubernetes files, compose output and JSON does the inner one win, if it names its
+  zone. What stands behind the second time is read like a line without the first: a test compares all formats.
+- **Nine digits after the second** are how a line of `docker logs -t` is recognised. There, an indented line within a
+  second belongs to the entry above, unless it starts with a level.
 - **Times without a zone are UTC**, and the summary says how many lines that concerned.
 
 ## Finding

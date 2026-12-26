@@ -2,6 +2,18 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
+## Next
+
+- **Lines with two timestamps are understood,** as `docker logs -t`, `/docker` and `kubectl logs --timestamps` print
+  them. The second time, thread and logger used to stay in the message, so one message of Spring, Kafka, Redis or nginx
+  counted as many different ones, and levels were lost. Now they read the same as without the time of Docker.
+- The same for syslog, when a program writes its own time or JSON behind the header.
+- A printed configuration or stack trace in the logs of a container belongs to the message above it. Settings such as
+  `log.dir.failure.timeout.ms` no longer count as errors.
+- In containers, a program that writes local time without its zone no longer ends up hours off: the time of Docker or
+  Kubernetes counts.
+- A line of Redis that says `WARNING` is a warning, also when the word "fail" is in it.
+
 ## 1.11.0 (2026-12-26)
 
 - **Security, on Windows:** a program named like `docker.exe` or `ssh.exe` in the folder of the logs was started by
