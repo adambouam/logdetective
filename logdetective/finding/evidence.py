@@ -91,8 +91,10 @@ class _Distinct:
 def _trimmed(entry: Entry) -> Entry:
     """A copy small enough to keep many of: cleaned and masked first, as it will be shown, so that cutting it
     cannot cut a secret in half. The text for an AI is always masked. `raw` is not kept."""
-    message, *extra = clean_and_mask([entry.message, *entry.extra])
-    extra = [line[:EXTRA_CHARS] for line in extra if line]
+    message = clean_and_mask([entry.message, *entry.extra])[0]
+    # The stack lines are masked after the raw line: the message may have lost what tells that the next line
+    # is a secret, such as the ":" at the end of "password:".
+    extra = [line[:EXTRA_CHARS] for line in clean_and_mask([entry.raw, *entry.extra])[1:] if line]
     dropped = entry.extra_dropped + max(0, len(extra) - EXTRA_LINES)
     return replace(entry, message=message[:MESSAGE_CHARS], raw="", extra=extra[:EXTRA_LINES], extra_dropped=dropped)
 

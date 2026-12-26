@@ -274,6 +274,14 @@ class ForAi(CliTest):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn(b"## Files", done.stdout)
 
+    def test_a_password_with_its_value_on_the_next_line_stays_masked(self):
+        self.outage_log()
+        self.write("app/pw.log", "2026-03-10 09:39:10 INFO req-9f2a connecting password:\n  zebrahorse8\n")
+        self.assertNotIn("zebrahorse", self.run_cli("app", "--for-ai", "-")[1])
+        trace = self.run_cli("app", "--trace", "req-9f2a")[1]
+        self.assertIn("connecting password", trace)
+        self.assertNotIn("zebrahorse", trace)
+
     def test_only_the_text_on_standard_output(self):
         self.outage_log()
         code, out, _ = self.run_cli("app", "--for-ai", "-")

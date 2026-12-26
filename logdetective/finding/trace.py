@@ -19,7 +19,9 @@ _ID_WORD = re.compile(r"(?<![\w./-])(?:req|trace|tx|txn|corr|id)[-_:][\w-]{4,80}
 def masked_lines(entry: Entry, hide) -> tuple[str, list[str]]:
     """The message and its attached lines, masked together: a private key or a "password:"
     with its value on the next line can only be recognised as a whole."""
-    message, *extra = hide("\n".join([entry.message, *entry.extra])).split("\n")
+    message = hide("\n".join([entry.message, *entry.extra])).split("\n")[0]
+    # After the raw line: the message may have lost the ":" of a "password:" whose value is on the next line.
+    extra = hide("\n".join([entry.raw, *entry.extra])).split("\n")[1:]
     return message, extra
 
 
