@@ -118,6 +118,7 @@ Type `/remote` in the window. Nothing is installed or written there:
 /remote me@vm1                                 connect
 /remote me@vm1 /var/log/shop /var/log/*.log    connect and load files, folders or .gz
 /remote me@vm1 journal 2h                      connect and load its system journal
+/remote me@vm1:2222                            another port than 22
 /remote off                                    come back; !exit does the same
 ```
 
@@ -129,11 +130,13 @@ Type `/remote` in the window. Nothing is installed or written there:
 - **Login:** if a machine is new or wants a password, the window steps aside, `ssh` asks its questions in the normal
   terminal, and the window comes back. logdetective never sees the password. One login lasts until you leave.
   Reading its logs again after that, or after a lost connection, asks once more. A key or an SSH agent needs no
-  questions. Ports and key files belong into `~/.ssh/config`.
+  questions. Key files belong into `~/.ssh/config`.
 - **On Windows** you still need a key, because `ssh` there would ask again for every command. If one is missing, the
   window shows the commands to set it up. Connect once with `ssh me@vm1` in a normal terminal first.
 - **It needs** `ssh` on your side (Windows 10 and 11 have it) and Linux with `tar` on the other.
 - **Names are better than numbers:** IP addresses are masked, so files of `me@10.0.0.5` show as `<IP>:/var/log/...`.
+- **A Docker container** with an SSH server is reached through your own computer and the port it was given with `-p`:
+  `/remote root@localhost:2222`. Its name only means something inside Docker.
 - What a command leaves running in the background there ends with that command.
 
 ### Installing it there

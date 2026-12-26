@@ -8,6 +8,8 @@ What users notice, newest first. Work that is not released yet stands under "Nex
   aside, `ssh` asks in the normal terminal, and the window comes back. logdetective never sees the password.
 - When a login fails, the message fits the reason: a machine that takes only keys, one whose identity has changed, or
   a missing key. On Windows it no longer suggests `ssh-copy-id`, which does not exist there.
+- `/remote me@my-vm:2222` uses another port. For a name that your computer does not know, the message says so, and how
+  to reach a Docker container.
 
 ## 1.7.1 (2026-12-26)
 

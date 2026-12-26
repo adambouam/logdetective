@@ -30,7 +30,7 @@ while [ "$1" = -o ]; do
     shift 2
 done
 home="FOLDER/${1##*@}"; shift
-[ -d "$home" ] || { echo "ssh: Could not resolve hostname" >&2; exit 255; }
+[ -d "$home" ] || { echo "ssh: Could not resolve hostname ${home##*/}: Name or service not known" >&2; exit 255; }
 [ ! -f "$home/refuse" ] || { cat "$home/refuse" >&2; exit 255; }
 if [ -f "$home/password" ]; then  # only a login that may ask gets in, and what shares its connection
     if [ -n "$asks" ]; then echo asked >> "$home/asked"; cat "$home/password" >&2; [ ! -s "$home/password" ] || exit 255
@@ -100,6 +100,18 @@ class Targets(unittest.TestCase):
                             ("me@fe80::1", "fe80::1")):
             self.assertEqual(Machine(good).label, label)
 
+    def test_a_port_behind_the_name(self):
+        for typed, address, by_hand in (
+                ("me@vm1:2222", "ssh://me@vm1:2222", "-p 2222 me@vm1"), ("vm1:22", "ssh://vm1:22", "-p 22 vm1"),
+                ("ssh://me@vm1:2222", "ssh://me@vm1:2222", "-p 2222 me@vm1"), ("ssh://vm1", "ssh://vm1", "vm1"),
+                ("me@[fe80::1]:2222", "ssh://me@[fe80::1]:2222", "-p 2222 me@fe80::1"),
+                ("me@fe80::1", "me@fe80::1", "me@fe80::1"), ("::1", "::1", "::1"), ("vm1", "vm1", "vm1")):
+            with self.subTest(typed), mock.patch.object(subprocess, "Popen") as popen:
+                Machine(typed).popen()
+                self.assertEqual(popen.call_args[0][0][-2:], [address, "sh"])
+                # This is what the user has to type, also behind ssh-copy-id.
+                self.assertTrue(remote._explained(typed, "Host key verification failed.").endswith(f": ssh {by_hand}"))
+
     def test_only_wildcards_and_the_home_folder_mean_something_there(self):
         for word, expected in (("/var/log/*.log", "/var/log/*.log"), ("~/x y", "~'/x y'"), ("~me/a", "~me/a"),
                                ("$(id).log", "'$(id).log'"), ("a[0-9]?", "a[0-9]?"), ("a[;id]", "'a[;id]'"),
@@ -115,6 +127,10 @@ class Targets(unittest.TestCase):
     def test_messages_say_what_to_do(self):
         for said, expected in (("Host key verification failed.", "ssh me@vm1"),
                                ("x\nno route to host\n", "no route to host"),
+                               ("ssh: Could not resolve hostname vm1: No address associated with hostname",
+                                "no machine named vm1. "),
+                               ("ssh: Could not resolve hostname vm1: Temporary failure in name resolution",
+                                "Temporary failure"),  # the name may be right
                                ("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.",
                                 "not the machine it was"),
                                ("me@vm1: Permission denied (publickey).", "IdentityFile"),
@@ -495,7 +511,7 @@ class InTheWindow(Remote, SessionTest):
                          "/remote off", ENTER, "/remote me@vm1", ENTER, "/remote me@vm2", ENTER, "!pwd", ENTER,
                          "nowhere", ENTER, "./mine.log", ENTER, "!cd nowhere", ENTER)
         for expected in ("Write a machine after /remote", "is not a machine", "me@vm2 did not accept your key",
-                         "Cannot connect to me@nobody",
+                         "knows no machine named nobody",
                          "You are on this computer already", "Nothing found on me@vm1 at: nowhere",
                          "It is on this computer: type /remote off first"):
             self.assertIn(expected, text.replace("\n  ", " "))
@@ -613,6 +629,12 @@ class InTheWindow(Remote, SessionTest):
         # Once for all commands, and once more for all that is read after leaving.
         self.assertEqual((home / "asked").read_text(), "asked\n" * 2)
         self.ends((home / "link").read_text().strip())  # also when it was not the current machine any more
+
+    def test_a_machine_with_a_port(self):
+        self.machine("vm1:2222")
+        self.play("/remote me@vm1:2222 logs", ENTER, "/files", ENTER)
+        self.assertIn("Now on me@vm1:2222", self.results)
+        self.assertIn("vm1:2222/logs/shop.log", self.results)
 
     def test_a_wrong_password_and_a_key_that_works(self):
         home = self.machine("vm1")

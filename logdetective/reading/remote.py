@@ -32,6 +32,8 @@ MAX_MESSAGES = 200_000
 _CHANGED = "HOST IDENTIFICATION HAS CHANGED"
 MAX_HEADER = 1 << 20  # bytes of one header of tar, such as a very long name
 _TARGET = re.compile(r"(?!-)[\w.%:@/\[\]-]{1,300}", re.A)
+# A port behind the name, but not the end of an IPv6 address without brackets such as fe80::1.
+_WITH_PORT = re.compile(r"(?P<user>[^@/]*@)?(?P<host>[^:@/\[\]]+|\[[^\[\]]+\]):(?P<port>\d+)")
 _WILDCARD = re.compile(r"([*?]|\[[\w!^.-]+\])", re.A)
 
 # Files that never hold readable log lines are not even sent: some are huge.
@@ -111,6 +113,7 @@ class Machine:
         if not _TARGET.fullmatch(target):
             raise ValueError(f"'{target}' is not a machine. Write for example /remote me@my-vm")
         self.target = target
+        self._address = f"ssh://{target}" if _WITH_PORT.fullmatch(target) else target  # as ssh wants a port
         self.label = target.removeprefix("ssh://").rpartition("@")[2]  # in front of its files
         self.folder = self.home = self.previous = ""
         self.root = self.root_allowed = self.has_journal = False
@@ -193,7 +196,7 @@ class Machine:
         options = [f"BatchMode={'no' if asking else 'yes'}", *OPTIONS, *options]
         if self._sockets:
             options.append(f"ControlPath={self._sockets.replace('%', '%%')}/s")
-        command = [*ssh, *(word for o in options for word in ("-o", o)), self.target, "sh"]
+        command = [*ssh, *(word for o in options for word in ("-o", o)), self._address, "sh"]
         # In a session of its own, ssh finds no terminal to ask questions on. When it may ask, it opens the
         # terminal itself. Its input is our pipe, so a password never passes through logdetective.
         flags = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if WINDOWS
@@ -546,13 +549,14 @@ def _quoted(word: str, wildcards: bool = True) -> str:
 
 def _explained(target: str, said: str, asked: bool = False) -> str:
     """The message of ssh, with what to do about it. `asked` tells whether it could ask the user."""
+    by_hand = _by_hand(target)
     if _CHANGED in said:
         return (f"{target} is not the machine it was: its key has changed. After a new installation that is normal, "
-                f"otherwise somebody may be in between. For the details, run this in a normal terminal: ssh {target}")
+                f"otherwise somebody may be in between. For the details, run this in a normal terminal: ssh {by_hand}")
     if "ost key verification failed" in said:
         return (f"Not connected, because you did not confirm that this is {target}." if asked else
                 f"This computer does not know {target} yet. Run this once in a normal terminal and check what it "
-                f"asks: ssh {target}")
+                f"asks: ssh {by_hand}")
     refused = re.search(r"Permission denied \(([^)]*)\)", said)  # with the ways to log in that it offers
     if refused and not re.search("password|keyboard", refused[1]):
         return (f"{target} did not accept your key, and it takes no passwords. If you have a key file for it, name "
@@ -561,11 +565,23 @@ def _explained(target: str, said: str, asked: bool = False) -> str:
     if refused:
         return f"{target} did not accept that login." if asked else (
             f"{target} did not accept a key, and the window cannot ask for a password here. " + _key_setup(target))
+    unknown = re.search(r"Could not resolve hostname (\S+): (?!Temporary failure)", said)
+    if unknown:
+        return (f"This computer knows no machine named {unknown[1]}. Check the name or use the IP address. A Docker "
+                "container is reached through this computer and the port it was given: /remote root@localhost:2222")
     lines = [line for line in said.splitlines() if line.strip()]
     return f"Cannot connect to {target}: {lines[-1].strip()}" if lines else f"{target} did not answer."
 
 
+def _by_hand(target: str) -> str:
+    """The machine as ssh and ssh-copy-id take it on a command line."""
+    name = target.removeprefix("ssh://")
+    found = _WITH_PORT.fullmatch(name)
+    return f"-p {found['port']} {found['user'] or ''}{found['host'].strip('[]')}" if found else name
+
+
 def _key_setup(target: str) -> str:
+    target = _by_hand(target)
     keys = sorted((Path.home() / ".ssh").glob("id_*.pub"))
     if not keys:
         return "Make a key in a normal terminal with ssh-keygen, then try again to see the next step."

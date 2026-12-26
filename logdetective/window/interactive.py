@@ -732,7 +732,7 @@ class Shell:
     def cmd_remote(self, argument: str) -> Menu | None:
         target, _, rest = argument.partition(" ")
         if not target:
-            raise ValueError("Write a machine after /remote, such as /remote me@my-vm"
+            raise ValueError("Write a machine after /remote, such as /remote me@my-vm, or me@my-vm:2222 for another port"
                              + (". /remote off comes back to this computer." if self.machine else ""))
         if target.lower() == "off":
             return self.leave_machine()
