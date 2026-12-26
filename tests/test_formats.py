@@ -419,6 +419,26 @@ class Crashes(Case):
         self.assertEqual(len(self.journal("ERROR: TypeError: x", *self.CRASHES["node"])), 1)
         self.assertEqual(len(self.journal("MemoryError", "MemoryError")), 2)
 
+    def test_an_exception_with_a_code_in_brackets(self):
+        frame = "   at Shop.Pay.Run()"
+        for text in ("System.Data.SqlClient.SqlException (0x80131904): Timeout",
+                     "System.Net.Sockets.SocketException (111): Connection refused"):
+            for wrapper in self.WRAPPERS:
+                for level in ("WARN", "ERROR"):
+                    with self.subTest(wrapper=wrapper, level=level, text=text):
+                        self.assertEqual([(a, n) for a, _, n in self.wrapped(wrapper, f"{level} no", text, frame)],
+                                         [(level, 2)])
+            for header in ("Dec 20 09:15:30 host shop[7]: ", "2026-12-20T09:15:30.123456+00:00 host shop[7]: "):
+                with self.subTest(header=header, text=text):
+                    entry, = self.read(f"{header}WARN no\n{header}{text}\n{header}{frame}\n")
+                    self.assertEqual((entry.level, len(entry.extra)), ("WARN", 2))
+        node = "TypeError [ERR_INVALID_ARG_TYPE]: x", "    at f (/a.js:1:2)"
+        for wrapper in self.WRAPPERS:
+            with self.subTest(wrapper=wrapper, text=node[0]):
+                self.assertEqual([x[0] for x in self.wrapped(wrapper, "INFO start", *node)], ["INFO", "ERROR"])
+                self.assertEqual([x[0] for x in self.wrapped(wrapper, "ERROR no", *node)], ["ERROR"])
+        self.assertEqual([e.level for e in self.journal("INFO start", *node)], ["INFO", "ERROR"])
+
     def test_a_sentence_that_starts_with_an_exception_is_a_message(self):
         for text in ("PaymentError for order 7 failed", "NetworkError while saving: refused",
                      "a.b.PayException thrown, order failed"):

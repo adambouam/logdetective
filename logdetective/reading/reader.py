@@ -79,8 +79,10 @@ _STACK = re.compile(r"\s*at\s+\S|\s*File \"|Traceback|Caused by|panic:|goroutine
                     r"|\s*\.\.\. \d+ (?:more|common)|\s*[\w$.]*(?:Exception|Error)\b|#\d+ "
                     r"|\s+\S+\.(?:go|py|rb|js|ts|rs|php|c|cpp|java):\d+")
 _EXCEPTION = re.compile(r"[\w$]+(?:\.[\w$]+)*(?:Exception|Error)\b")
+_CODE = r"(?: [\[(][\w.-]{1,60}[\])])?"  # "SqlException (0x80131904): x", "TypeError [ERR_X]: x"
 # "java.io.IOException: lost" or "MemoryError", but not "PaymentError for order 7 failed", which is a message.
-_EXCEPTION_LINE = re.compile(r"[\w$]{1,80}(?:\.[\w$]{1,80}){0,20}(?:(?<=Exception)|(?<=Error))(?::|\s{0,40}$)")
+_EXCEPTION_LINE = re.compile(r"[\w$]{1,80}(?:\.[\w$]{1,80}){0,20}(?:(?<=Exception)|(?<=Error))"
+                             + _CODE + r"(?::|\s{0,40}$)")
 _CALL_LINE = re.compile(r"[\w./*()$-]{1,200}\(.{0,300}\)$")  # Go frames have no indent
 _CRI = re.compile(r"\s(?:stdout|stderr) [FP] ?")
 _SYSLOG = re.compile(r"\s(\S+) ([\w./@-]+)(\[\d+\])?: ?")
@@ -95,11 +97,11 @@ _PADDED_ERROR = re.compile(r"\s{1,40}(?:\[(?:error|fatal|critical)\]|(?:error|fa
 _COUNTER = r"(?!(?i:\d[\d.]{0,20}|none|null|true|false)\s{0,40}$)"  # "TimeoutError: 0" in a summary is no crash
 _DIED = re.compile(r"panic: " + _COUNTER + r"|Exception in thread ")
 # Without a package, so not Java. Python names the missing key, which may be a number.
-_UNCAUGHT = re.compile(r"[A-Z]\w{0,80}(?:Error|Exception): " + _COUNTER + r"|KeyError: ")
+_UNCAUGHT = re.compile(r"[A-Z]\w{0,80}(?:Error|Exception)" + _CODE + ": " + _COUNTER + r"|KeyError: ")
 _TRACEBACK = "Traceback (most recent"
 _TRACE_START = re.compile(r"(?:\s{1,40}\+ Exception Group )?Traceback \(most recent")
 _ANOTHER_CAUSE = ("During handling of the above", "The above exception was")
-_WITH_PACKAGE = re.compile(r"[\w$]{1,80}(?:\.[\w$]{1,80}){1,20}(?:(?<=Exception)|(?<=Error)): ")
+_WITH_PACKAGE = re.compile(r"[\w$]{1,80}(?:\.[\w$]{1,80}){1,20}(?:(?<=Exception)|(?<=Error))" + _CODE + ": ")
 _OWN_TIME = re.compile(r"(?:(?:time|ts|t)=)?[\[(\"'<]?(?:[A-Z], \[)?\d{4}[-/]\d\d[-/]\d\d[T ]\d\d:\d\d"
                        r"|[IWEF]\d{4} \d\d:\d\d:\d\d\.\d")  # the second is glog, as of Kubernetes
 _STAMPED_TRACE = re.compile(r"\s+(?:at \S|File \"|\.\.\. \d+ (?:more|common))|Traceback \(most|Caused by:"
