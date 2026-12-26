@@ -2,7 +2,7 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
-## Next
+## 1.11.0 (2026-12-26)
 
 - **Security, on Windows:** a program named like `docker.exe` or `ssh.exe` in the folder of the logs was started by
   `/docker`, `/remote` and `/copy` instead of the real one. Now only installed programs are.
