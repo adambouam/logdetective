@@ -136,7 +136,9 @@ The model is Claude Code: full window, input box always at the bottom, buttons t
 ## Working on it
 
 - **Try the real window.** Two serious bugs in "Add as logs" passed all unit tests and were obvious on screen.
-- **Have another agent review larger changes.** The first review of the shell commands found 19 problems.
+- **Another agent reviews every feature, again and again until it finds nothing that has to be corrected.** The owner
+  wants releases to be clean. The first review of the shell commands found 19 problems. 1.12.0 went out without one and
+  could miss a whole outage, and the first correction of that hid one again.
 - **Test the oldest Python (3.11) and Windows.** Both found hangs that the newest Python on Linux did not.
 - **A test that is only slow somewhere may show a real bug.** GitHub's slow Windows tests led to one: threads that
   interrupted each other without end on a busy processor. First find out why, then give a test more time.

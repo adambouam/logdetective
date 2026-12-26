@@ -9,7 +9,8 @@ argument-hint: "[version]"
 Do only the steps the owner asked for. "Merge" does not mean "install".
 
 1. **Look first.** `git status` is clean, `git fetch` shows nothing new on `main`, and the owner has tried the change
-   or did not want to.
+   or did not want to. The cycle in `review-branch` ended clean for the last commit that changes the program. If not,
+   run it now. If it does not end clean, do not release, and tell the owner why.
 2. **Version.** Patch for corrections, minor for new features. Change it in `logdetective/__init__.py` only. In
    `CHANGELOG.md`, put the version and today's date over what stands under "Next". A change that users cannot
    notice needs no version. Commit as "Set the version to X.Y.Z".

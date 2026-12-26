@@ -56,6 +56,8 @@ scripts/try_window.sh 100x30 logs/ -- /files Enter   # use the real window and p
 6. **Update** `README.md` if users notice the change, `CHANGELOG.md` always, and `docs/decisions.md` if
    the owner decided something or if the reason is not obvious from the code.
 7. **Commit** on the branch, adding files by name. Never `git add -A`: large logs may lie around.
+8. **Review until it is clean:** after every feature or change of behaviour, use `/review-branch` without being asked.
+   The `reviewer` looks, you correct, and it looks again, until nothing is left that has to be corrected.
 
 **Only when the owner asks:** merging into `main`, pushing, releasing, installing the user's copy, deleting
 branches, closing issues, or changing what Claude may do in `.claude/settings.json`. Then use `/release`.
@@ -79,12 +81,12 @@ branches, closing issues, or changing what Claude may do in `.claude/settings.js
 | formats, timestamps, skipped lines | agent `log-reader` |
 | spikes, patterns, ranking | agent `outage-analyst` |
 | the window, keys, `!` commands | agent `window-builder` |
-| a second opinion before merging | `/review-branch`, which starts the agent `reviewer` |
+| after every feature, until no bugs are found | `/review-branch`, which starts the agent `reviewer` |
 | proof that it works, on Linux and Windows | `/test`, or the agent `tester` |
 | looking at the real window | `/try-window` |
 | a log format that is not read well | `/add-log-format` |
 | regular upkeep | `/maintain` |
 | merge, push, tag, install | `/release` |
 
-Small changes need no agent. Give an agent the goal, the files and how to check the result, and verify
-what it reports before relying on it.
+Building something small needs no agent, but its review does. Give an agent the goal, the files and how to check
+the result, and verify what it reports before relying on it.
