@@ -364,7 +364,9 @@ class Crashes(Case):
     def test_many_crashes_in_quick_succession(self):
         """Each is an error. Merged into a few entries, a spike would be gone."""
         java = "java.io.IOException: x", "\tat a.B.c(B.java:1)", "Caused by: java.io.IOException: y", "\tat d"
-        for name, crash in {**self.CRASHES, "java, logged": java}.items():
+        group = ("  + Exception Group Traceback (most recent call last):", "  | ExceptionGroup: two (1 sub-exception)",
+                 "  +-+---------------- 1 ----------------", "    | ValueError: disk", "    +----------------")
+        for name, crash in {**self.CRASHES, "java, logged": java, "python, group": group}.items():
             rows = [text for _ in range(30) for text in crash]
             lines = [f"2026-12-20T09:15:{30 + i // 100}.{i % 100:02d}0000000Z {text}\n" for i, text in enumerate(rows)]
             with self.subTest(name):
@@ -405,6 +407,24 @@ class Crashes(Case):
                     self.assertEqual([(a, n) for a, _, n in self.wrapped(wrapper, *rows)], [(level, len(rows) - 1)])
             with self.subTest(wrapper="journal", first=rows[0]):
                 self.assertEqual([(e.level, len(e.extra)) for e in self.journal(*rows)], [(level, len(rows) - 1)])
+
+    def test_one_crash_with_a_group_or_a_level_with_a_colon(self):
+        group = "  + Exception Group Traceback (most recent call last):", "  | ExceptionGroup: two (1 sub-exception)"
+        for wrapper in self.WRAPPERS:
+            with self.subTest(wrapper):
+                self.assertEqual(len(self.wrapped(wrapper, "Exception in thread T-1 (run):" if wrapper != "plain" else
+                                                  "ERROR no", *group)), 1)
+        self.assertEqual(len(self.journal("ERROR: TypeError: x", *self.CRASHES["node"])), 1)
+        self.assertEqual(len(self.journal("MemoryError", "MemoryError")), 2)
+
+    def test_an_exception_logged_as_information_in_syslog(self):
+        """With an exact time it is clear that both were written at once."""
+        rows = "INFO Fetch failed, retrying", "java.io.IOException: lost", "\tat a.B.c(B.java:1)"
+        entry, = self.read("".join(f"2026-12-20T09:15:30.12345{i}+00:00 host shop[7]: {x}\n"
+                                   for i, x in enumerate(rows)))
+        self.assertEqual((entry.level, len(entry.extra)), ("INFO", 2))
+        found = self.read("".join(f"Dec 20 09:15:30 host shop[7]: {x}\n" for x in rows))
+        self.assertEqual([e.level for e in found], ["INFO", "ERROR"])
 
     def test_the_program_itself_says_it_is_a_warning(self):
         text = "ConnectionError: timed out, retry 1 of 5"
@@ -462,7 +482,8 @@ class Crashes(Case):
                     found = self.read("".join(f"{header}{x}\n" for x in ("INFO start", *crash, "INFO again")))
                     self.assertEqual([(e.level, len(e.extra)) for e in found],
                                      [("INFO", 0), ("ERROR", len([x for x in crash if x]) - 1), ("INFO", 0)])
-            java = "java.io.IOException: lost", "\tat a.B.c(B.java:1)", "Caused by: a.b.CError: x", "\tat a.B.d(B.java:2)"
+            java = ("java.io.IOException: lost", "\tat a.B.c(B.java:1)", "Caused by: a.b.CError: x",
+                    "\tat a.B.d(B.java:2)")
             python = self.CRASHES["python"]
             chained = *python, "", "During handling of the above exception, another exception occurred:", "", *python
             for first, trace in (("WARN Fetch failed", java), ("ERROR Fetch failed", java), ("ERROR no", chained),

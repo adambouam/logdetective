@@ -774,7 +774,7 @@ def _from_program_in_syslog(prefix: str, rest: str, line: str, ts: float, times:
         return None
     body, service = rest[header.end():], header[2].rsplit("/", 1)[-1]
     if current and 0 <= ts - current.ts <= 1 and header[0].rstrip() in current.raw[:MAX_EXTRA_LINE]:
-        if _continues_in_syslog(body, current, ts):
+        if _continues_in_syslog(body, current, ts, exact=not is_syslog):
             return Attached(body) if body and not body.isspace() else JOINED
     if _begins_crash(body) and header[1] not in _LEVEL_NAMES:
         entry = _crash(body, line, ts, service)
@@ -793,14 +793,15 @@ def _from_program_in_syslog(prefix: str, rest: str, line: str, ts: float, times:
     return entry
 
 
-def _continues_in_syslog(body: str, current: Entry, ts: float) -> bool:
-    """Whether a line belongs to the entry above, by the same process and within a second."""
+def _continues_in_syslog(body: str, current: Entry, ts: float, exact: bool) -> bool:
+    """Whether a line belongs to the entry above, by the same process and within a second. Old syslog writes no
+    fractions: there, "INFO done" and an exception in the same second may have nothing to do with each other."""
     if _PADDED_LEVEL.match(body) or _is_crash(body, current):
         return False
     if current.crashed or current.traced:
         return not body or body.isspace() or _TRACE_LINE.match(body) is not None or _ends_trace(body, current)
     if _EXCEPTION.match(body):  # logged with the message above it, or a message of its own
-        return current.level in ("WARN", "ERROR", "FATAL") and ts - current.ts < 0.05
+        return ts - current.ts < 0.05 and (exact or current.level in ("WARN", "ERROR", "FATAL"))
     return _STAMPED_TRACE.match(body) is not None
 
 
@@ -848,7 +849,7 @@ def _is_crash(line: str, current: Entry) -> bool:
         return not (traceback and current.last.startswith(_ANOTHER_CAUSE) or java and not current.last[:1].isspace())
     if java:  # loggers print these below their own message
         return current.crashed
-    if current.crashed and not traceback:
+    if current.crashed and not (traceback and (not current.last or current.last.startswith(_ANOTHER_CAUSE))):
         return True
     if current.level in ERROR_LEVELS or current.level == "UNKNOWN" and _BAD_WORDS.search(current.message):
         return False  # "could not save: failed", with the reason below
@@ -1110,8 +1111,8 @@ def _from_journal(data: dict, times: TimeParser, current: Entry | None):
     priority = str(data.get("PRIORITY", ""))
     if above and priority in tuple("0123") and above.level not in ERROR_LEVELS:
         above = None  # an error of its own, not the rest of a harmless message
-    alone = above and (above.crashed or above.raw.endswith(f": {above.message}"))  # not logged with a level
-    if (alone and _EXCEPTION.match(first) and _EXCEPTION.match(above.message)
+    alone = above and _EXCEPTION.match(above.raw.partition(": ")[2])  # not logged with a level in front
+    if (alone and _EXCEPTION.match(first)
             and not (_in_python(above) and _ends_python(first, above))):
         above = None  # two errors in quick succession
     assumed = times.assumed_zone, set(times.unclear_zones), times.assumed_year
