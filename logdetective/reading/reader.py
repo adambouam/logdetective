@@ -776,6 +776,8 @@ def _from_program_in_syslog(prefix: str, rest: str, line: str, ts: float, times:
         if in_trace or (_STAMPED_TRACE.match(body) and not _is_crash(body, current)
                         and not _EXCEPTION.match(body)):  # that may be a message of its own
             return Attached(body)
+    if _begins_crash(body) and header[1] not in _LEVEL_NAMES:
+        return _crash(body, line, ts, service)
     if not (_OWN_TIME.match(body) or body.startswith("{") and body.endswith("}")):
         return None
     entry = _from_container(body, line, ts, times, service, None)

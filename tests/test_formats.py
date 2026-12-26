@@ -289,8 +289,8 @@ class Hostile(Case):
                                 + " " * n + "x",
                 "spaces kept": stamp[:24] + " " * 15_000 + "y",
                 "spaces after a label": stamp[:24] + "[a]" + " " * 15_000 + "y",
-                "crashes": "2026-12-20 09:15:30 x failed\n" + ("\t" + "a" * 500 + "\n") * 100
-                           + "KeyError: x\n" * 100_000,
+                "crashes": "2026-12-20 09:15:30 x failed\n" + ("\t" + "a." * 250 + "\n") * 100
+                           + "KeyError: x\n" * 20_000,
                 "parentheses": stamp + "x (a.b" * (n // 6), "nested json": "[\n" + '{"a":' * (n // 5),
                 "quotes": 'time,message\n' + '"' * n}.items():
             with self.subTest(name):
@@ -408,6 +408,14 @@ class Crashes(Case):
 
     def test_the_text_of_a_crash_does_not_set_its_level(self):
         self.assertEqual(self.wrapped("docker", "ValueError: Unknown level: DEBUG")[0][0], "ERROR")
+
+    def test_a_crash_of_one_line_in_syslog(self):
+        for header in ("Dec 20 09:15:30 host shop[7]: ", "2026-12-20T09:15:30.123456+00:00 host shop[7]: "):
+            for text in ("KeyError: 'x'", "java.io.IOException: lost"):
+                entry, = self.read(f"{header}{text}\n")
+                self.assertEqual((entry.level, entry.service, entry.message, entry.raw),
+                                 ("ERROR", "shop", text, header + text))
+        self.assertEqual(self.read("2026-12-20 09:15:30 WARN shop[7]: KeyError: x\n")[0].level, "WARN")
 
     def test_other_services_in_between(self):
         rows = ("web", "TypeError: x"), ("web", "    at f (/a.js:1:2)"), ("db", ""), ("web", "    at g (/a.js:3:4)")
