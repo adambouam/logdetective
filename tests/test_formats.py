@@ -458,12 +458,18 @@ class Crashes(Case):
     def test_traces_in_syslog(self):
         for header in ("Dec 20 09:15:30 host shop[7]: ", "2026-12-20T09:15:30.123456+00:00 host shop[7]: "):
             for name, crash in self.CRASHES.items():
-                if name == "go":
-                    continue  # its lines cannot be told from messages here, but the panic is found
                 with self.subTest(header=header, crash=name):
                     found = self.read("".join(f"{header}{x}\n" for x in ("INFO start", *crash, "INFO again")))
                     self.assertEqual([(e.level, len(e.extra)) for e in found],
-                                     [("INFO", 0), ("ERROR", len(crash) - 1), ("INFO", 0)])
+                                     [("INFO", 0), ("ERROR", len([x for x in crash if x]) - 1), ("INFO", 0)])
+            java = "java.io.IOException: lost", "\tat a.B.c(B.java:1)", "Caused by: a.b.CError: x", "\tat a.B.d(B.java:2)"
+            python = self.CRASHES["python"]
+            chained = *python, "", "During handling of the above exception, another exception occurred:", "", *python
+            for first, trace in (("WARN Fetch failed", java), ("ERROR Fetch failed", java), ("ERROR no", chained),
+                                 ("ERROR TypeError: x", self.CRASHES["node"]), ("WARN retry", python)):
+                with self.subTest(header=header, first=first, trace=trace[0]):
+                    entry, = self.read("".join(f"{header}{x}\n" for x in (first, *trace)))
+                    self.assertEqual((entry.level, len(entry.extra)), (first.split()[0], len([x for x in trace if x])))
 
 
 class Ranking(Case):
