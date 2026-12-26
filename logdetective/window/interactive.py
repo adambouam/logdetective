@@ -37,7 +37,7 @@ from logdetective.window.session import (Investigation, Line, Stopped, level_pie
                                          looks_like_path, plural, split_paths)
 
 REPORT_NAME, DEMO_NAME = "logdetective-report.html", "logdetective-demo"
-AI_NOTE = "logdetective sent nothing anywhere. Masking is best effort: read it before you paste it."
+AI_NOTE = "Masking is best effort: read it before you paste it."
 MAX_LISTED = 200
 
 

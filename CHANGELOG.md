@@ -5,6 +5,7 @@ What users notice, newest first. Work that is not released yet stands under "Nex
 ## Next
 
 - In the input box, the `!` of a shell command now takes the place of the `❯` instead of standing behind it.
+- The note after **Copy for AI** is shorter.
 
 ## 1.7.0 (2026-12-26)
 
