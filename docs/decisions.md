@@ -32,6 +32,10 @@ file when something is decided; change an entry only when the owner changes thei
   zone. What stands behind the second time is read like a line without the first: a test compares all formats.
 - **Nine digits after the second** are how a line of `docker logs -t` is recognised. There, an indented line within a
   second belongs to the entry above, unless it starts with a level.
+- **A crash after a harmless message is an entry of its own** (`_is_crash`): after `INFO`, `DEBUG` or no level, and
+  except for Python's traceback also after `WARN`. Attached to it, the crash would have no level and an outage could
+  vanish, as in 1.12.0. Java exceptions with their package and tracebacks below `WARN` stay attached, because loggers
+  print them there. In doubt a false error is better than a lost one.
 - **Times without a zone are UTC**, and the summary says how many lines that concerned.
 
 ## Finding

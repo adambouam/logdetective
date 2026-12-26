@@ -86,7 +86,13 @@ _RFC5424 = re.compile(r"\s(\S+) (\S+) (\S+) (\S+) (?:-|\[.*?\])\s?")
 _PRI = re.compile(r"<(\d{1,3})>(1 )?")
 _JOURNAL_NOTE = re.compile(r"-- (?:Logs begin|Journal begins|Boot |Reboot|No entries)")
 _NANO_ZONES = ("Z", "+", "-")
-_PADDED_LEVEL = re.compile(r"\s{1,8}[\[(]?(?:" + _UPPER + r")\b")  # "  WARN x" is no part of the entry above
+_PADDED_LEVEL = re.compile(r"\s{1,40}[\[(]?(?:" + _UPPER + r")\b")  # "  WARN x" is no part of the entry above
+_PADDED_ERROR = re.compile(r"\s{1,40}(?:\[(?:error|fatal|critical)\]|(?:error|fatal|critical): ?"
+                           r"(?!\s{0,40}(?:null|none|nil|undefined|false|0|''|\"\"|\[\]|\{\})?,?\s{0,40}$))", re.I)
+# How the last words of a program begin. A logger prints a traceback too, but only below its own message.
+_DIED = re.compile(r"panic: |Exception in thread ")
+_UNCAUGHT = re.compile(r"[A-Z]\w{0,80}(?:Error|Exception): ")  # without a package, so not Java
+_TRACEBACK = "Traceback (most recent"
 _OWN_TIME = re.compile(r"(?:(?:time|ts|t)=)?[\[(\"'<]?(?:[A-Z], \[)?\d{4}[-/]\d\d[-/]\d\d[T ]\d\d:\d\d"
                        r"|[IWEF]\d{4} \d\d:\d\d:\d\d\.\d")  # the second is glog, as of Kubernetes
 _STAMPED_TRACE = re.compile(r"\s+(?:at \S|File \"|\.\.\. \d+ (?:more|common))|Traceback \(most|Caused by:"
@@ -146,6 +152,7 @@ class Entry:
     line: int
     extra: list[str] = field(default_factory=list)  # attached stack trace
     extra_dropped: int = 0
+    until: float = 0.0  # when the last attached line was written, if that is known
 
     def full_text(self) -> str:
         text = "\n".join([self.raw, *self.extra])
@@ -684,6 +691,11 @@ def _parse(line: str, times: TimeParser, service: str, current: Entry | None):
         source = _COMPOSE.match(line)
         if source:
             body = line[source.end():]
+            stamp = times.find(body) if _has_docker_time(body) else None
+            if stamp:  # docker compose logs -t, kubectl logs --prefix --timestamps
+                same = current and current.raw.startswith(source[0])
+                return _from_docker(body[stamp[2] + 1:], line, stamp[0], times, source[1] or source[2],
+                                    current if same else None)
             if body.startswith("{") or times.find(body):
                 return _from_container(body, line, None, times, source[1] or source[2], current)
 
@@ -694,7 +706,7 @@ def _parse(line: str, times: TimeParser, service: str, current: Entry | None):
             entry = _from_container(body, line, found[0], times, service, None)
             if isinstance(entry, Entry):
                 return entry
-        if current and _STAMPED_TRACE.match(body):
+        if current and _STAMPED_TRACE.match(body) and not _is_crash(body, current):
             return Attached(body)
     if found is None:
         if line.startswith("<Event"):
@@ -702,6 +714,8 @@ def _parse(line: str, times: TimeParser, service: str, current: Entry | None):
         if _joined(line, current):
             return JOINED
         if _TRACE_LINE.match(line) or (current and current.extra and _ends_trace(line, current)):
+            if current and _is_crash(line, current):
+                return _from_text("", " " + line, line, current.ts, current.service)
             return None if current else "stack trace without an entry"
         return "no timestamp"
     ts, start, end, glog, is_syslog = found
@@ -711,13 +725,17 @@ def _parse(line: str, times: TimeParser, service: str, current: Entry | None):
     if cri:
         body = rest[cri.end():]
         return _from_container(body, line, ts, times, service, current)
-    if start == 0 and line[10] == "T" and line[19:20] == "." and line[29:30] in _NANO_ZONES and line[20:29].isdigit():
+    if start == 0 and _has_docker_time(line):
         return _from_docker(rest[1:], line, ts, times, service, current)
-    if is_syslog:
-        entry = _from_program_in_syslog(rest, line, ts, times, current)
+    if is_syslog or start == 0 and "]: " in rest[:200]:  # newer systems write the header with an ISO time
+        entry = _from_program_in_syslog(prefix, rest, line, ts, times, current, is_syslog)
         if entry:
             return entry
     return _from_text(prefix, rest, line, ts, service, glog, is_syslog)
+
+
+def _has_docker_time(line: str) -> bool:
+    return line[10:11] == "T" and line[19:20] == "." and line[29:30] in _NANO_ZONES and line[20:29].isdigit()
 
 
 def _from_docker(body: str, line: str, ts: float, times: TimeParser, service: str, current: Entry | None):
@@ -725,27 +743,36 @@ def _from_docker(body: str, line: str, ts: float, times: TimeParser, service: st
     program wrote. Or of a program with such times of its own."""
     if not body or body.isspace():
         return JOINED if current else "empty line"
-    above = current if current and abs(ts - current.ts) < 1 and not _PADDED_LEVEL.match(body) else None
+    # Printing a long configuration takes a while. But a program that indents all its messages keeps their times.
+    near = current and abs(ts - max(current.ts, current.until)) < 1 and ts - current.ts < 10
+    above = current if near and not _PADDED_LEVEL.match(body) else None
     entry = _from_container(body, line, ts, times, service, above)
     if isinstance(entry, Entry):
         entry.ts, entry.raw = ts, cut(line, MAX_TEXT)
+    elif above:
+        above.until = ts
     return entry
 
 
-def _from_program_in_syslog(rest: str, line: str, ts: float, times: TimeParser, current: Entry | None):
+def _from_program_in_syslog(prefix: str, rest: str, line: str, ts: float, times: TimeParser,
+                            current: Entry | None, is_syslog: bool):
     """What a program wrote with its own time, or as JSON, behind the header of syslog. None for all else."""
     header = _SYSLOG.match(rest)
-    if not header:
+    if not header or not (is_syslog or header[3]):
         return None
     body, service = rest[header.end():], header[2].rsplit("/", 1)[-1]
-    if (current and current.service == service and 0 <= ts - current.ts <= 1 and _STAMPED_TRACE.match(body)
-            and not _EXCEPTION.match(body)):  # that may be a message of its own
-        return Attached(body)
+    if current and current.service == service and 0 <= ts - current.ts <= 1:
+        in_trace = _in_python(current) and (body[:1].isspace() or _ends_python(body, current))
+        if in_trace or (_STAMPED_TRACE.match(body) and not _is_crash(body, current)
+                        and not _EXCEPTION.match(body)):  # that may be a message of its own
+            return Attached(body)
     if not (_OWN_TIME.match(body) or body.startswith("{") and body.endswith("}")):
         return None
     entry = _from_container(body, line, ts, times, service, None)
     if isinstance(entry, Entry):
         entry.ts, entry.raw = ts, cut(line, MAX_TEXT)  # one clock for all programs in the file
+        priority = _PRI.match(prefix) if entry.level == "UNKNOWN" else None
+        entry.level = _priority_level(int(priority[1])) if priority else entry.level
     return entry
 
 
@@ -765,9 +792,30 @@ def _joined(line: str, current: Entry | None) -> bool:
 def _ends_trace(line: str, current: Entry) -> bool:
     if _CALL_LINE.match(line):
         return True
-    after_frame = current.extra[-1][:1].isspace()
-    in_python = any(e.startswith("Traceback (most recent") for e in current.extra[:3])
-    return after_frame and in_python and _PYTHON_END.match(line) is not None
+    return _in_python(current) and _ends_python(line, current)
+
+
+def _in_python(current: Entry) -> bool:
+    return current.message.startswith(_TRACEBACK) or any(e.startswith(_TRACEBACK) for e in current.extra[:3])
+
+
+def _ends_python(line: str, current: Entry) -> bool:
+    after_frame = current.extra and current.extra[-1][:1].isspace()
+    return bool(after_frame and _PYTHON_END.match(line))
+
+
+def _is_crash(line: str, current: Entry) -> bool:
+    """Whether a line that looks like a stack trace is a new error, and not part of the entry above. A crash right
+    after "INFO request done" has nothing to do with it, and must not vanish in there."""
+    if current.level in ERROR_LEVELS or not (
+            _DIED.match(line) or _UNCAUGHT.match(line) or line.startswith(_TRACEBACK)):
+        return False
+    if any(map(_STACK.match, current.extra)):
+        return False  # its next line, or the next cause
+    if current.level == "UNKNOWN" and _BAD_WORDS.search(current.message):
+        return False  # "could not save: failed", with the reason below
+    # Below a warning it was logged on purpose, and a message without a level becomes an error through it.
+    return current.level in ("DEBUG", "INFO") or not line.startswith(_TRACEBACK)
 
 
 def _from_text(prefix: str, rest: str, line: str, ts: float, service: str,
@@ -785,9 +833,7 @@ def _from_text(prefix: str, rest: str, line: str, ts: float, service: str,
     rest = rest.lstrip("])\"'>")
     pri = _PRI.match(prefix) if prefix else None
     if pri:
-        severity = int(pri[1]) % 8
-        level = ("FATAL" if severity <= 2 else "ERROR" if severity == 3 else
-                 "WARN" if severity == 4 else "INFO" if severity <= 6 else "DEBUG")
+        level = _priority_level(int(pri[1]))
         header = _RFC5424.match(rest) if pri[2] else None
         if header:
             service = header[2] if header[2] != "-" else service
@@ -822,6 +868,12 @@ def _from_text(prefix: str, rest: str, line: str, ts: float, service: str,
         prefix = ""
     message = f"{prefix} {rest.strip(' |-:]')}".strip() or "(empty message)"
     return Entry(ts, level, service, message, cut(line, MAX_TEXT), "", 0)
+
+
+def _priority_level(priority: int) -> str:
+    severity = priority % 8
+    return ("FATAL" if severity <= 2 else "ERROR" if severity == 3 else
+            "WARN" if severity == 4 else "INFO" if severity <= 6 else "DEBUG")
 
 
 def _without_header(rest: str) -> str:
@@ -897,11 +949,18 @@ def _from_container(body: str, line: str, ts: float | None, times, service, curr
             return _from_json(data, line, times, service, current, ts)
     if _joined(body, current):
         return JOINED
+    if not body or body.isspace():
+        return JOINED if current else "empty line"
     if current and (_TRACE_LINE.match(body) or current.extra and _ends_trace(body, current)):
-        return Attached(body)
+        own = (_is_crash(body, current) or body[0].isspace() and (
+            _OWN_TIME.match(body.lstrip()) or current.level not in ERROR_LEVELS and _PADDED_ERROR.match(body)))
+        if not own:
+            return Attached(body)
     clock = times if ts is None else times.inside
     assumed = clock.assumed
     inner = clock.find(body)
+    if inner and ts is not None and body[inner[1]:inner[2]].isdigit() and abs(inner[0] - ts) > 2 * 86400:
+        inner = None  # "1234567890 bytes sent"
     if inner:
         if current and inner[1] == 0 and _STAMPED_TRACE.match(body[inner[2] + 1:]):
             return Attached(body[inner[2] + 1:])
@@ -940,7 +999,11 @@ def _from_json(data, line: str, times: TimeParser, service: str, current, fallba
         return "invalid JSON"
     if "__REALTIME_TIMESTAMP" in data:
         return _from_journal(data, times, current)
-    ts = _json_time(data, times) or fallback_ts
+    clock = times if fallback_ts is None else times.inside
+    assumed = clock.assumed
+    ts = _json_time(data, clock)
+    if ts is None or clock.assumed != assumed:  # better the time of the wrapper than a guess
+        ts = ts if fallback_ts is None else fallback_ts
     if ts is None:
         return "no timestamp"
     log = data.get("log")

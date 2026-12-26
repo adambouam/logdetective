@@ -212,6 +212,51 @@ class TwoTimestamps(Case):
             (0, "ERROR", "shop", "Pay: No disk", 1), (0, found[1].level, "cron", found[1].message, 0),
             (1, "UNKNOWN", "cron", "backup of 2026-12-20 10:15:30 done", 0)])
 
+    def test_short_lines_with_a_time(self):
+        found = self.read("09:15:30 INFO started\n09:15:31 x\n[09:15:33]\n")
+        self.assertEqual([e.message for e in found], ["started", "x", "(empty message)"])
+        self.assertEqual(len(self.read("1766222130\n")), 1)
+        self.assertFalse(self.stats.bad)
+
+    def test_json_in_local_time_without_its_zone(self):
+        stamp, inner = "2026-12-20T09:15:30.000000000Z", '{"time":"2026-12-20 14:45:30","level":"error","msg":"x"}'
+        for line in (f"{stamp} {inner}", f"{stamp} stdout F {inner}", json.dumps({"log": inner, "time": stamp})):
+            entry, = self.read(line + "\n")
+            self.assertEqual((entry.ts, entry.level, self.stats.assumed_zone), (WHEN, "ERROR", 0))
+            entry, = self.read(line.replace("14:45:30", "14:45:30+05:30") + "\n")
+            self.assertEqual((entry.ts, self.stats.assumed_zone), (WHEN, 0))
+
+    def test_an_unclear_date_does_not_beat_the_exact_one(self):
+        entry, = self.read("2026-06-05T09:15:30.1Z stdout F 06/05/2026 09:15:30 +0000 ERROR x\n")
+        self.assertEqual(datetime.fromtimestamp(entry.ts, timezone.utc).month, 6)
+
+    def test_the_priority_of_syslog_counts_if_the_program_names_no_level(self):
+        for text, level in (("2026-12-20 09:15:30 No disk", "ERROR"), ('{"msg":"No disk"}', "ERROR"),
+                            ("2026-12-20 09:15:30 INFO No disk", "INFO")):
+            entry, = self.read(f"<11>Dec 20 09:15:30 host shop[7]: {text}\n")
+            self.assertEqual((entry.level, entry.message), (level, "No disk"))
+
+    def test_a_long_configuration(self):
+        rows = [(i / 10, f"\tlog.dir.failure.timeout.ms{i} = 3") for i in range(1, 25)]
+        entry, = self.docker("INFO KafkaConfig values:", *rows)
+        self.assertEqual((entry.level, len(entry.extra)), ("INFO", 24))
+        indented = self.docker("INFO start", *[(i / 2, f"  request {i}") for i in range(1, 100)])
+        self.assertGreater(len(indented), 4)  # a program that indents everything keeps its times
+
+    def test_every_wrapper_with_a_second_time(self):
+        inner = "2026-12-20 10:15:30,123 ERROR [main] com.x.Pay - No disk"
+        for before, service in (("2026-12-20T09:15:30.000000+00:00 host web[7]: ", "web"),
+                                ("web-1  | 2026-12-20T09:15:30.000000000Z ", "web"),
+                                ("[pod/web-7/web] 2026-12-20T09:15:30.000000000Z ", "web")):
+            entry, = self.read(before + inner + "\n")
+            self.assertEqual((entry.ts, entry.level, entry.service, entry.message, entry.raw),
+                             (WHEN, "ERROR", service, "Pay: No disk", before + inner))
+
+    def test_a_number_behind_the_time_is_no_second_time(self):
+        for before in ("2026-12-20T09:15:30.000000000Z ", "2026-12-20T09:15:30.000000000Z stdout F "):
+            entry, = self.read(before + "1234567890 bytes failed\n")
+            self.assertEqual((entry.ts, entry.message), (WHEN, "1234567890 bytes failed"))
+
     def test_programs_with_their_own_time_in_syslog(self):
         for text, level, message in (
                 ('time="2026-12-20T09:15:30.1Z" level=error msg="No disk"', "ERROR", "No disk"),
@@ -232,6 +277,7 @@ class Hostile(Case):
                 "event": "<Event>" + "<Provider Name='a" * (n // 17),
                 "event levels": "<Event><Provider Name='a'>" + "<Level>2" * (n // 8),
                 "brackets": stamp + "[a] " * (n // 4), "spaces": stamp + "x" + " " * n + "y",
+                "padded error": f"2026-12-20T09:15:30.000000000Z INFO a\n2026-12-20T09:15:30.000000001Z  error: {' ' * n}x",
                 "parentheses": stamp + "x (a.b" * (n // 6), "nested json": "[\n" + '{"a":' * (n // 5),
                 "quotes": 'time,message\n' + '"' * n}.items():
             with self.subTest(name):
@@ -239,6 +285,74 @@ class Hostile(Case):
                 self.read(f"{text}\n{stamp}done\n")
                 self.assertLess(time.process_time() - began, 3)
                 self.assertGreaterEqual(self.stats.entries, 1)
+
+
+class Crashes(Case):
+    """A program that dies prints its last words without a level, often right after a harmless message."""
+    CRASHES = {
+        "go": ("panic: index out of range", "", "goroutine 1 [running]:", "main.main()", "\t/app/main.go:7 +0x1d"),
+        "node": ("TypeError: x is not a function", "    at f (/a.js:1:2)", "    at g (/a.js:3:4)"),
+        "python": ("Traceback (most recent call last):", '  File "a.py", line 1, in f', "    foo()", "ValueError: disk"),
+        "java": ('Exception in thread "main" java.lang.OutOfMemoryError: heap', "\tat a.B.c(B.java:1)")}
+    WRAPPERS = {
+        "plain": lambda i, text: text if i else f"2026-12-20 09:15:30 {text}",
+        "docker": lambda i, text: f"2026-12-20T09:15:30.00{i}000000Z {text}",
+        "kubernetes": lambda i, text: f"2026-12-20T09:15:30.00{i}000000Z stderr F {text}",
+        "docker json": lambda i, text: json.dumps({"log": text + "\n", "time": f"2026-12-20T09:15:30.00{i}000000Z"}),
+        "compose": lambda i, text: f"web-1  | 2026-12-20T09:15:30.00{i}000000Z {text}",
+        "pod": lambda i, text: f"[pod/web-7/web] 2026-12-20T09:15:30.00{i}000000Z {text}"}
+
+    def wrapped(self, wrapper, *texts):
+        found = self.read("".join(self.WRAPPERS[wrapper](i, text) + "\n" for i, text in enumerate(texts)))
+        self.assertFalse(self.stats.bad)
+        return [(e.level, e.message, len(e.extra)) for e in found]
+
+    def test_a_crash_after_a_harmless_message_is_an_error(self):
+        for wrapper in self.WRAPPERS:
+            for name, crash in self.CRASHES.items():
+                with self.subTest(wrapper=wrapper, crash=name):
+                    info, error, after = self.wrapped(wrapper, "INFO start", *crash, *(
+                        ["2026-12-20 09:15:31 INFO again"] if wrapper == "plain" else ["INFO again"]))
+                    self.assertEqual((info, after), (("INFO", "start", 0), ("INFO", "again", 0)))
+                    self.assertEqual((error[0], error[2]), ("ERROR", len([x for x in crash if x]) - 1))
+                    self.assertIn(crash[0].rstrip(":")[:20], error[1])
+
+    def test_a_crash_after_a_message_without_a_level(self):
+        for name, crash in self.CRASHES.items():
+            with self.subTest(name):  # Python's says little without the message above, which becomes the error
+                self.assertEqual([level for level, _, _ in self.wrapped("docker", "listening on 80", *crash)],
+                                 ["ERROR"] if name == "python" else ["UNKNOWN", "ERROR"])
+
+    def test_an_exception_that_was_logged_belongs_to_its_message(self):
+        java = "java.io.IOException: Connection to 2 was lost", "\tat a.B.c(B.java:1)", "Caused by: a.b.CError: x"
+        python = self.CRASHES["python"]
+        for wrapper in self.WRAPPERS:
+            for first, trace in (("INFO Fetch failed", java), ("WARN Fetch failed", java), ("WARN retry", python),
+                                 ("ERROR no", python), ("ERROR no", self.CRASHES["node"]), ("could not save", python)):
+                with self.subTest(wrapper=wrapper, first=first, trace=trace[0]):
+                    (_, _, attached), = self.wrapped(wrapper, first, *trace)
+                    self.assertEqual(attached, len(trace))
+
+    def test_an_indented_error_in_a_container(self):
+        for text in ("  error: disk full", "  [error] disk full", "\tError: disk full", "          ERROR disk full",
+                     "  2026-12-20 09:15:30,005 ERROR disk full"):
+            with self.subTest(text):
+                self.assertEqual(self.wrapped("docker", "INFO start", text),
+                                 [("INFO", "start", 0), ("ERROR", "disk full", 0)])
+        for text in ("  error: null,", "  error: 0", "\terror.log = /x", "    Error: inner"):
+            with self.subTest(text):
+                first = "ERROR start" if "inner" in text else "INFO start"
+                self.assertEqual(self.wrapped("docker", first, text), [(first[:-6], "start", 1)])
+
+    def test_traces_in_syslog(self):
+        for header in ("Dec 20 09:15:30 host shop[7]: ", "2026-12-20T09:15:30.123456+00:00 host shop[7]: "):
+            for name, crash in self.CRASHES.items():
+                if name == "go":
+                    continue  # its lines cannot be told from messages here, but the panic is found
+                with self.subTest(header=header, crash=name):
+                    found = self.read("".join(f"{header}{x}\n" for x in ("INFO start", *crash, "INFO again")))
+                    self.assertEqual([(e.level, len(e.extra)) for e in found],
+                                     [("INFO", 0), ("ERROR", len(crash) - 1), ("INFO", 0)])
 
 
 class Ranking(Case):

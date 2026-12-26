@@ -2,6 +2,19 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
+## Next
+
+- **A crash right after a harmless message is an error again.** Version 1.12.0 took a Go panic, an uncaught error of
+  Node or a Python traceback in the logs of a container for a part of the `INFO` line above it, so a whole outage could
+  go unnoticed. In ordinary files, and in Kubernetes files, that was so in every version. Now such a crash is an entry
+  of its own everywhere. An exception that a program logged itself still belongs to its message.
+- In containers, an indented line such as `  error: disk full` is an error of its own again.
+- Lines of ten characters or fewer that start with a time are read again. 1.12.0 skipped them as "unreadable".
+- JSON with a local time that names no zone no longer beats the exact time of Docker or Kubernetes.
+- A second time is also understood in syslog with an ISO time in its header, as newer systems write it, and in
+  `docker compose logs -t` and `kubectl logs --prefix --timestamps`. The priority of syslog counts again if the program
+  names no level.
+
 ## 1.12.0 (2026-12-26)
 
 - **Lines with two timestamps are understood,** as `docker logs -t`, `/docker` and `kubectl logs --timestamps` print

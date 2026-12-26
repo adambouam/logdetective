@@ -91,8 +91,8 @@ class TimeParser:
 
     @property
     def assumed(self) -> int:
-        """How many times were not complete: without a zone, or with only a time of day."""
-        return self.assumed_zone + self.assumed_date
+        """How many times left something open: the zone, the date, or which number is the month."""
+        return self.assumed_zone + self.assumed_date + self.unclear_dates
 
     def find(self, line: str):
         """Return (epoch, start, end, glog_level, is_syslog) for the line's own time, or None."""
