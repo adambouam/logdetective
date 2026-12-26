@@ -1,6 +1,7 @@
 """Shell commands inside the window: !ls, !cd, and what must never be run."""
 
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -9,14 +10,16 @@ from pathlib import Path
 from unittest import mock
 
 from logdetective.window import shell
+from logdetective.reading import docker
 from logdetective.reading.reader import LogReader
+from logdetective.reading.remote import Machine, RemoteError
 from logdetective.redact import redact
 from tests.helpers import TempDirTest
 # This also makes the bundled packages importable.
 from tests.test_interactive import BACKSPACE, ENTER, ESC, HOME, SessionTest, paste
 
 from logdetective.window.interactive import last_word, quoted
-from logdetective.window.screen import wrap
+from logdetective.window.screen import copy_to_clipboard, wrap
 
 POSIX = os.name == "posix"
 
@@ -525,6 +528,49 @@ class InTheWindow(SessionTest):
         self.assertRegex(self.screens[-1].rstrip().split("\n")[-1], r"here \u00b7 Nothing loaded")
         self.play("!cd ..", ENTER, columns=60)
         self.assertNotIn(self.dir.name, self.screens[-1].rstrip().split("\n")[-1])
+
+
+@unittest.skipIf(POSIX, "only Windows looks for programs in the current folder")
+class ProgramsInTheLogFolder(TempDirTest):
+    """Somebody's logs may come with a docker.exe. Only a ! command may start what lies there."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("docker", "ssh", "clip", "taskkill"):
+            (self.dir / f"{name}.exe").write_bytes(b"MZ")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.dir)
+
+    def started(self, action):
+        """The programs that this wants to start, without starting them."""
+        with mock.patch.object(subprocess, "Popen", side_effect=FileNotFoundError) as popen:
+            try:
+                action()
+            except (OSError, ValueError):
+                pass
+        return [call.args[0][0] for call in popen.call_args_list]
+
+    def test_they_are_never_started(self):
+        web = docker.Logs((docker.Container("web"),))
+        for name, action in {"docker ps": docker.containers, "docker logs": lambda: list(web.read(LogReader())),
+                             "ssh": lambda: Machine("vm1").popen(), "clip": lambda: copy_to_clipboard("x"),
+                             "taskkill": lambda: shell._stop(mock.Mock(pid=0))}.items():
+            for path in (os.environ["PATH"], f".;;{os.environ['PATH']}"):
+                with self.subTest(name, path=path[:3]), mock.patch.dict(os.environ, {"PATH": path}):
+                    for program in self.started(action):
+                        self.assertTrue(os.path.isabs(program), program)
+                        self.assertNotEqual(Path(program).parent.resolve(), self.dir.resolve())
+
+    def test_what_is_only_there_is_missing(self):
+        with mock.patch.dict(os.environ, {"PATH": "."}):
+            with self.assertRaisesRegex(ValueError, "no docker program on this computer"):
+                docker.containers()
+            with self.assertRaisesRegex(RemoteError, "ssh is missing on this computer"):
+                Machine("vm1").popen()
+
+    def test_a_program_that_is_named_with_its_folder(self):
+        with mock.patch.dict(os.environ, {"LOGDETECTIVE_SSH": r"C:\tools\ssh.exe -p 22"}):
+            self.assertEqual(self.started(lambda: Machine("vm1").popen()), [r"C:\tools\ssh.exe"])
 
 
 if __name__ == "__main__":

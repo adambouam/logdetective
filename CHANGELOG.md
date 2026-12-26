@@ -4,6 +4,8 @@ What users notice, newest first. Work that is not released yet stands under "Nex
 
 ## Next
 
+- **Security, on Windows:** a program named like `docker.exe` or `ssh.exe` in the folder of the logs was started by
+  `/docker`, `/remote` and `/copy` instead of the real one. Now only installed programs are.
 - `/events` loads the Windows event log, for example `/events 2h`, with the same choices as `/journal`. There is also a
   button for it. It reads the logs System and Application, with the messages the Event Viewer shows.
 - Files of the Windows event log (`.evtx`) can be opened on Windows.

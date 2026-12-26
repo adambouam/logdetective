@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 
 from logdetective.reading import journal
-from logdetective.reading.pipe import Output, hidden
+from logdetective.reading.pipe import Output, hidden, program
 from logdetective.reading.remote import Machine
 
 PATIENCE = 20  # seconds for the list of containers
@@ -51,7 +51,8 @@ def containers(machine: Machine | None = None) -> list[Container]:
                 output = running.stdout.read(1 << 24)
                 code, said = running.wait(), running.messages()
         else:
-            done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=PATIENCE, **hidden())
+            done = subprocess.run([program("docker"), *command[1:]], stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=PATIENCE, **hidden())
             output, code, said = done.stdout, done.returncode, done.stderr.decode("utf-8", "replace")
     except _MISSING:
         code, said = 127, ""
@@ -134,8 +135,8 @@ class Logs:
             with self.machine.run(f"exec {shlex.join(command)} 2>&1") as running:
                 yield running.stdout, running.wait
             return
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, bufsize=0, **hidden())
+        process = subprocess.Popen([program("docker"), *command[1:]], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, **hidden())
         try:
             yield process.stdout, process.wait
         finally:

@@ -110,6 +110,12 @@ The model is Claude Code: full window, input box always at the bottom, buttons t
   Whatever a command leaves running ends with logdetective.
 - **"Add as logs"** only appears when the output looks like a log, and adds all of it, not only what is shown.
 
+## Safety
+
+- **On Windows our own programs are searched only in `PATH`** (`program()` in `reading/pipe.py`), because Windows looks in
+  the current folder first. A `!` command still starts what lies there: the user typed it. When you test this, remove
+  the variable `NoDefaultCurrentDirectoryInExePath`, which Claude Code sets and which hides the problem.
+
 ## Working on it
 
 - **Try the real window.** Two serious bugs in "Add as logs" passed all unit tests and were obvious on screen.

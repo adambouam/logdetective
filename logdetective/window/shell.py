@@ -23,6 +23,7 @@ from dataclasses import dataclass
 
 from logdetective.output.report import _CONTROL
 from logdetective.reading.grep import GrepLines, is_grep
+from logdetective.reading.pipe import program
 from logdetective.reading.reader import _GENERIC_STEMS, LogReader, service_from_path
 from logdetective.reading.remote import AfterMark, Machine
 from logdetective.redact import EMAIL, IP, SECRET, redact
@@ -296,8 +297,9 @@ def _stop(process: subprocess.Popen) -> bool:
             job.end()
         else:
             try:
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], stdin=subprocess.DEVNULL,
-                               capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
+                subprocess.run([program("taskkill"), "/T", "/F", "/PID", str(process.pid)],
+                               stdin=subprocess.DEVNULL, capture_output=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
             except (OSError, subprocess.SubprocessError):
                 process.kill()
         try:

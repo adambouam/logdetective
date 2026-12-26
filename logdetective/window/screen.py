@@ -39,6 +39,7 @@ from prompt_toolkit.utils import get_cwidth
 
 from logdetective.output.hints import over_ssh
 from logdetective.output.report import clean
+from logdetective.reading.pipe import program
 from logdetective.window import fun
 from logdetective.window.session import Line, Stopped
 
@@ -752,7 +753,7 @@ def copy_to_clipboard(text: str) -> bool:
         else:
             return False
     try:
-        return subprocess.run(command, input=data, stdout=subprocess.DEVNULL, timeout=10,
-                              stderr=subprocess.DEVNULL).returncode == 0
+        return subprocess.run([program(command[0]), *command[1:]], input=data, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=10).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False

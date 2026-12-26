@@ -1,4 +1,4 @@
-"""Read what a program prints, and still notice in between that the user wants to stop."""
+"""Start a program safely, and read what it prints while the user can still stop it."""
 
 from __future__ import annotations
 
@@ -14,6 +14,19 @@ WINDOWS = os.name == "nt"
 TAIL = 2000  # bytes at the end of the output, where a program says what went wrong
 PAUSE = 0.2  # seconds until the user may be asked again whether to stop
 _CHUNK = 1 << 16
+
+
+def program(name: str) -> str:
+    """What to start for a program such as docker. Windows would look in the current folder first, and
+    that may be a folder of somebody's logs, so there we search PATH ourselves. Raises FileNotFoundError."""
+    if not WINDOWS or os.path.dirname(name):
+        return name
+    file = name if os.path.splitext(name)[1] else f"{name}.exe"
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        path = os.path.join(folder.strip('"'), file)
+        if os.path.isabs(path) and os.path.isfile(path):
+            return path
+    raise FileNotFoundError(f"{name} was not found")
 
 
 def hidden() -> dict:

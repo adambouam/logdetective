@@ -24,6 +24,8 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
+from logdetective.reading.pipe import program
+
 WINDOWS = os.name == "nt"
 OPTIONS = ("ConnectTimeout=10", "ServerAliveInterval=5", "ServerAliveCountMax=3", "LogLevel=ERROR",
            "ControlPersist=no", "RequestTTY=no", "RemoteCommand=none", "ClearAllForwardings=yes")
@@ -204,6 +206,7 @@ class Machine:
         flags = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if WINDOWS
                  else {"start_new_session": not asking})
         try:
+            command[0] = program(command[0])
             return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **flags, **streams)
         except FileNotFoundError:
             raise RemoteError(f"The program {ssh[0]} is missing on this computer.") from None
