@@ -1,1 +1,1 @@
-"""What the user gets: terminal summary, HTML report, Markdown case file and advice."""
+"""What the user gets: terminal summary, HTML report, Markdown for an AI chat and advice."""

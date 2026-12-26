@@ -16,10 +16,12 @@ from urllib.parse import unquote, urlparse
 
 from logdetective.finding.analysis import DEFAULT_LOOKBACK, Analysis, Spike, Suspect, analyse, duration
 from logdetective.finding.timeline import Pattern, Timeline
-from logdetective.finding.trace import find_trace, masked_lines
+from logdetective.finding.trace import find_ids, find_trace, masked_lines
 from logdetective.output import hints
-from logdetective.output.report import (case_file, clean, count_errors, file_remarks, html_report,
-                                        write_output, zone_note)
+from logdetective.finding.evidence import gather
+from logdetective.output.for_ai import for_ai
+from logdetective.output.report import (clean, count_errors, file_remarks, html_report, write_output,
+                                        zone_note)
 from logdetective.reading import journal
 from logdetective.reading.reader import ERROR_LEVELS, LEVELS, Entry, FileStats, LogReader, find_files
 from logdetective.reading.remote import Files, Machine
@@ -29,11 +31,6 @@ from logdetective.redact import redact
 Line = list[tuple[str, str]]
 Source = Callable[[LogReader], Iterator[Entry]]
 
-_ID_FIELD = re.compile(
-    r"(?:request|trace|correlation|transaction|session|span|req|order)[_-]?id[\"']?\s*[=:]\s*"
-    r"[\"']?([\w.:-]{4,80})", re.I)
-_UUID = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
-_ID_WORD = re.compile(r"(?<![\w./-])(?:req|trace|tx|txn|corr|id)[-_:][\w-]{4,80}", re.I)
 _CLOCK = r"\d{1,2}:\d\d(?::\d\d)?"
 _MOMENT = rf"(?:(\d{{4}}-\d\d-\d\d)[ T])?({_CLOCK})"
 _RANGE = re.compile(rf"\s*{_MOMENT}\s*(?:-|\u2013|to|\s)\s*{_MOMENT}\s*Z?\s*", re.I)
@@ -212,10 +209,20 @@ class Investigation:
         """Read the logs again for one ID: only counts and samples are kept in memory."""
         reader = self._reader()
         result = find_trace(self._entries(reader, self.files, self.sources), trace_id)
-        # A machine may be out of reach by now. Then "nothing found" would be wrong.
+        self._note_missed(reader)
+        return result
+
+    def for_ai(self) -> str:
+        """Evidence to paste into an AI chat. Reads the logs again for raw lines around each spike."""
+        reader = self._reader()
+        evidence = gather(self._entries(reader, self.files, self.sources), self.analysis.spikes, self.lookback)
+        self._note_missed(reader)
+        return for_ai(self.timeline, self.analysis, self.stats, evidence)
+
+    def _note_missed(self, reader: LogReader) -> None:
+        """A machine may be out of reach by now. Then "nothing found" would be wrong."""
         before = {s.path for s in self.stats if s.failed}
         self.missed = sorted({s.machine for s in reader.stats if s.machine and s.failed and s.path not in before})
-        return result
 
     # ------------------------------------------------------------ filters
 
@@ -301,8 +308,9 @@ class Investigation:
     def write_html(self, path: Path) -> None:
         write_output(path, html_report(self.timeline, self.analysis, self.stats, self.lookback))
 
-    def write_case(self, path: Path) -> None:
-        write_output(path, case_file(self.timeline, self.analysis, self.stats))
+    @staticmethod
+    def write_text(path: Path, text: str) -> None:
+        write_output(path, text)
 
     # ------------------------------------------------------------ views
 
@@ -444,11 +452,6 @@ def _indented(line: str, limit: int) -> str:
     """Clean a line but keep its indentation, which makes stack traces readable."""
     line = line.expandtabs(4)
     return " " * min(12, len(line) - len(line.lstrip(" "))) + clean(line, limit)
-
-
-def find_ids(text: str) -> list[str]:
-    ids = _ID_FIELD.findall(text) + _ID_WORD.findall(text) + _UUID.findall(text)
-    return list(dict.fromkeys(i.strip(".:-_") for i in ids if any(map(str.isdigit, i))))
 
 
 def _moment(day: str, clock: str) -> datetime:

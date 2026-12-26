@@ -39,7 +39,7 @@ What probably caused spike 1?
 > 1. [75] INFO  payments: configuration reloaded file=<PATH> db.pool.max=<N> previous=<N>
   2. [74] WARN  payments: waiting for a free database connection <*> queue=<N>
   3. [65] ERROR payments: timeout acquiring database connection from pool <*> waited_ms=<N>
-  [ Errors ]  [ Trace a request ]  [ Open report ]  [ Save case file ]
+  [ Errors ]  [ Trace a request ]  [ Open report ]  [ Copy for AI ]
 ```
 
 - **Keys:** arrows choose, Enter confirms, Tab completes, Esc goes back, Ctrl+D leaves. Ctrl+C stops
@@ -55,6 +55,7 @@ What probably caused spike 1?
   a scan.
 - **Copying:** `/copy` copies the last result. To select text yourself, hold Shift while dragging (in
   most terminals), or type `/mouse` to turn the mouse off.
+- **Copy for AI**, or `/copy ai`, copies the evidence to paste into a chat with an AI assistant. See below.
 
 - **The Log**, the mascot, greets you with a random move when the window opens, and the words shine during a scan.
   `/fun` turns that off, and is remembered. Nothing moves in terminals without color.
@@ -82,6 +83,26 @@ Tracing an ID reads the files again, because only counts and samples stay in mem
 
 Copying a file in Explorer and pressing Ctrl+V does nothing in most terminals. Drag the file in, or
 paste its path. Windows paths also work in WSL.
+
+## Ask an AI assistant
+
+logdetective itself uses no AI. When you want a second opinion from one, **Copy for AI** (or `/copy ai`) reads
+the logs once more and copies Markdown that you paste into the chat yourself. Nothing is sent anywhere.
+
+It gives the assistant the evidence to reason with, not only our conclusions:
+
+- counts per minute around each spike, also per failing service
+- the last warnings and errors, and the last lines of any level, before each spike
+- the first lines of each spike, and one failed request followed through all files
+- the messages that were new shortly before each spike, with sample lines
+- the most frequent errors, the files read, and lines that could not be read
+- last, logdetective's ranking, marked as a hint
+
+It stays under 30,000 characters (about 8,000 tokens), so it fits any chat. Secrets, e-mails and IPs are always
+masked here, even with `--no-mask`. Masking is best effort, so read it before you paste it.
+
+If the clipboard does not work, for example over SSH, `/copy ai notes.md` saves it as a file instead. In scripts:
+`logdetective logs/ --for-ai` writes `logdetective-for-ai.md`, and `--for-ai -` prints only the text.
 
 ## On a VM or server
 
@@ -138,7 +159,8 @@ logdetective demo                             # try it on sample logs with a kno
 logdetective /var/log/myapp                   # a folder
 logdetective api.log worker.log.gz "old/*.log"
 logdetective logs/ --trace req-8f3a21bc       # follow one request through all files
-logdetective logs/ --case-file                # also write a Markdown summary to share
+logdetective logs/ --for-ai                   # also write the evidence for an AI chat
+logdetective logs/ --for-ai - | clip.exe      # or copy only that (Windows and WSL)
 ```
 
 It prints a short summary and writes `logdetective-report.html`, a single file that works offline.
@@ -150,7 +172,7 @@ and text. Drag across a chart to zoom in.
 | `--journal [PERIOD]` | also read the systemd journal: `30m`, `2h`, `7d` or `boot` (default 24h) |
 | `-i`, `--interactive` | open the interactive mode with these files |
 | `--html FILE`, `--no-html` | choose the report's name, or skip it |
-| `--case-file [FILE.md]` | write a Markdown summary of under 200 lines |
+| `--for-ai [FILE.md]` | also write the evidence as Markdown for an AI chat; `-` prints only that. `--case-file` is its old name |
 | `--trace ID` | only show the entries that mention this ID |
 | `--tz ZONE` | zone for timestamps that name none, such as `+02:00` (default: UTC) |
 | `--lookback MINUTES` | how long before a spike to look for causes (default: 15) |
@@ -200,7 +222,7 @@ A high score is a lead to check, not proof.
   says so; `--tz` changes it.
 - A cause that was never logged, or lies before the first log line, cannot be found.
 - Masking is best effort. It knows common forms of passwords, tokens, keys, e-mails and IPs.
-  Read a case file before you share it.
+  Read the text for an AI before you paste it.
 - Speed was about 39,000 lines (4.6 MB) per second on the development machine, so roughly 4 minutes
   per GB. Memory use depends on the number of patterns, not on file size.
 - Beyond 5,000 patterns, further new messages are counted together, and the report says so. The same

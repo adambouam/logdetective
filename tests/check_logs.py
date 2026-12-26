@@ -52,7 +52,7 @@ def run(path: Path, out: Path):
     """Start the real program, as a user would. Returns its output and the files it wrote."""
     html, case = out / "report.html", out / "case.md"
     done = subprocess.run(
-        [sys.executable, "-m", "logdetective", str(path), "--html", str(html), f"--case-file={case}"],
+        [sys.executable, "-m", "logdetective", str(path), "--html", str(html), f"--for-ai={case}"],
         cwd=PROJECT, env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"},
         stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace", timeout=TIMEOUT)
     return done, *(f.read_text("utf-8") if f.exists() else "" for f in (html, case))

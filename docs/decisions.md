@@ -13,6 +13,11 @@ file when something is decided; change an entry only when the owner changes thei
 - **It must install itself** with one command or a double click, also on servers without internet, Python or root.
 - **It must be useful on VMs over SSH:** no desktop needed, reports can be fetched, the journal can be read.
 
+- **Copy for AI instead of a case file.** The owner doubted the case file would be used, and wanted something to
+  paste into an AI chat. It gives raw evidence first and our ranking last, so the assistant can come to its own
+  view. logdetective still makes no network calls: the user pastes it. Always masked, at most 30,000 characters.
+- **`/copy` stays** for the last result. `/copy ai` is the same command with an argument, so there is one to remember.
+
 ## Reading
 
 - **Lines are never dropped silently.** Skipped lines are counted and listed by reason.

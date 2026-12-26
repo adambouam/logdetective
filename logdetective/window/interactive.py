@@ -27,7 +27,7 @@ from logdetective import __version__
 from logdetective.finding.analysis import Suspect
 from logdetective.finding.timeline import Pattern
 from logdetective.output import hints
-from logdetective.output.report import OutputError, clean
+from logdetective.output.report import OutputError, check_output, clean
 from logdetective.reading import journal
 from logdetective.reading.remote import Machine
 from logdetective.reading.timestamps import format_utc, parse_tz
@@ -36,8 +36,8 @@ from logdetective.window.screen import MENU_ROWS, PASTE, STYLE, Menu, Option, Sc
 from logdetective.window.session import (Investigation, Line, Stopped, level_piece, looks_like_log,
                                          looks_like_path, plural, split_paths)
 
-REPORT_NAME, CASE_NAME, DEMO_NAME = ("logdetective-report.html", "logdetective-case.md",
-                                     "logdetective-demo")
+REPORT_NAME, DEMO_NAME = "logdetective-report.html", "logdetective-demo"
+AI_NOTE = "logdetective sent nothing anywhere. Masking is best effort: read it before you paste it."
 MAX_LISTED = 200
 
 
@@ -96,14 +96,14 @@ class Shell:
             Command("time", "FROM-TO", "Show a time range, such as 10:10-10:20 or spike", self.cmd_time),
             Command("reset", "", "Remove all filters", self.cmd_reset),
             Command("report", "[FILE]", "Write the HTML report and open it", self.cmd_report),
-            Command("case", "[FILE.md]", "Save a Markdown summary to share", self.cmd_case),
             Command("files", "", "Files read and lines skipped", self.cmd_files),
             Command("lookback", "MINUTES", "How long before a spike to look for causes", self.cmd_lookback),
             Command("tz", "ZONE", "Zone of timestamps that name none, such as +02:00", self.cmd_tz),
             Command("reload", "", "Read all files again", self.cmd_reload),
             Command("new", "", "Forget everything and start over", self.cmd_new),
             Command("demo", "", "Try it on sample logs with a known cause", self.cmd_demo),
-            Command("copy", "", "Copy the last result to the clipboard", self.cmd_copy),
+            Command("copy", "[ai [FILE.md]]", "Copy the last result; ai copies evidence for an AI chat",
+                    self.cmd_copy),
             Command("mouse", "", "Turn the mouse off to select text, or on again", self.cmd_mouse),
             Command("fun", "", "Turn the mascot and the shining words off, or on again", self.cmd_fun),
             Command("help", "", "Show all commands", self.cmd_help),
@@ -433,7 +433,7 @@ class Shell:
             option("Errors", lambda: self.list_patterns(True)),
             option("Trace a request", lambda: self.cmd_trace("")),
             option("Open report", lambda: self.cmd_report("")),
-            option("Save case file", lambda: self.cmd_case("")),
+            option("Copy for AI", lambda: self.cmd_copy("ai")),
             *([self._leave_button()] if self.machine else [])]
 
     def pattern_option(self, p: Pattern, lead: str, suspect: Suspect | None = None) -> Option:
@@ -593,14 +593,36 @@ class Shell:
                    + ([] if opened else self.fetch_lines(path)
                       or [[("class:dim", "Open it in a browser to see it.")]]))
 
-    def cmd_case(self, name: str) -> None:
+    def copy_for_ai(self, name: str) -> None:
+        """Evidence to paste into an AI chat, or with a name, saved as a file. Nothing is sent anywhere."""
         self.need_logs()
-        path = Path(name.strip("\"'") or CASE_NAME).expanduser()
-        self.case.write_case(path)
-        self.saved.append(path.absolute())
-        self.print([[("class:good", "Case file written: "), ("", clean(str(path.absolute())))],
-                    *self.fetch_lines(path),
-                    [("class:dim", "Masking is best effort. Read it before you share it.")]])
+        if name and not name.strip("\"'"):
+            raise ValueError("Type /copy ai, or /copy ai FILE.md to save it as a file.")
+        path = Path(name.strip("\"'")).expanduser() if name else None
+        if path:
+            check_output(path)  # before reading everything again, not after
+        self.case.on_progress = self._progress
+        self._scan_started = time.monotonic()
+        try:
+            with self._scanning(fun.PACKING):
+                text = self.case.for_ai()
+        except Stopped:
+            self.say("Stopped. Nothing was copied.")
+            return
+        for machine in self.case.missed:
+            self.say(f"{machine} could not be read completely, so lines may be missing.", "class:warn")
+        size = plural(text.count("\n"), "line")
+        if path:
+            self.case.write_text(path, text)
+            self.saved.append(path.absolute())
+            self.print([[("class:good", f"Saved {size} for an AI chat: "), ("", clean(str(path.absolute())))],
+                        *self.fetch_lines(path), [("class:dim", AI_NOTE)]])
+        elif self.copy_text(text):
+            self.say(f"Copied {size} to paste into an AI chat. {AI_NOTE}")
+        else:
+            self.screen.terminal_clipboard(text)
+            self.say(f"Sent {size} to your terminal's clipboard. If nothing arrives, /copy ai FILE.md saves it "
+                     f"as a file. {AI_NOTE}")
 
     def fetch_lines(self, path: Path) -> list[Line]:
         command = hints.fetch([path])
@@ -657,8 +679,13 @@ class Shell:
                  f"The real cause is in {DEMO_NAME}/ANSWER.md.")
         return self.load(lambda: self.case.add_files([str(Path(DEMO_NAME, "logs"))]))
 
-    def cmd_copy(self, _: str) -> None:
+    def cmd_copy(self, argument: str) -> None:
         self._keep_copy = True  # a second /copy copies the same result
+        what, _, name = argument.strip().partition(" ")
+        if what.lower() == "ai":
+            return self.copy_for_ai(name.strip())
+        if what:
+            raise ValueError("Type /copy for the last result, or /copy ai for evidence to paste into an AI chat.")
         if not self._copyable.strip():
             raise ValueError("There is no result to copy yet.")
         size = plural(self._copyable.count("\n") + 1, "line")
@@ -953,7 +980,8 @@ class ShellCompleter(Completer):
         if command and space:
             choices = {"service": shell.case.services, "level": shell.case.levels,
                        "time": lambda: ["spike"],
-                       "trace": lambda: shell.case.ids_in([p for p, _ in shell.case.patterns(True)], 8)}
+                       "trace": lambda: shell.case.ids_in([p for p, _ in shell.case.patterns(True)], 8),
+                       "copy": lambda: ["ai"]}
             if command.name in choices:
                 if shell.screen.busy:  # a scan is changing the data right now
                     return
@@ -961,7 +989,7 @@ class ShellCompleter(Completer):
                     if value.lower().startswith(rest.lower()):
                         yield Completion(value, start_position=-len(rest), display=clean(value, 40))
                 return
-            if command.name not in ("scan", "report", "case"):
+            if command.name not in ("scan", "report"):
                 return
             if command.name == "scan" and shell.machine:
                 return

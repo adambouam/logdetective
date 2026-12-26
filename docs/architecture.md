@@ -9,7 +9,7 @@ files, pipes, journal, !commands
    ▼
  Timeline ──► analysis: spikes, then suspects with a score
    │
-   ├─ output/     terminal summary, HTML report, Markdown case file
+   ├─ output/     terminal summary, HTML report, Markdown for an AI chat
    └─ window/     the interactive mode, which asks the same questions again and again
 ```
 
@@ -29,8 +29,10 @@ sample lines per pattern stay. That is why tracing a request reads the files aga
 | `finding/grouping.py` | masking and grouping, after the Drain algorithm |
 | `finding/timeline.py` | counts per pattern in slots that widen as the logs get longer |
 | `finding/analysis.py` | finds spikes, their exact start and end, and ranks suspects |
-| `finding/trace.py` | all entries that mention one ID |
-| `output/report.py`, `output/template.html` | all three kinds of output |
+| `finding/trace.py` | all entries that mention one ID, and request IDs in a text |
+| `finding/evidence.py` | reads the logs again for raw lines and counts per minute around each spike |
+| `output/report.py`, `output/template.html` | terminal summary and HTML report |
+| `output/for_ai.py` | Markdown to paste into an AI chat: evidence first, our ranking last |
 | `output/hints.py` | advice for protected logs and remote machines |
 | `window/session.py` | `Investigation`: what is loaded, filters, texts to show. Knows nothing about the screen |
 | `window/interactive.py` | `Shell`: commands and menus; decides what typed text means |

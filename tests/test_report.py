@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from logdetective.cli import main
+from logdetective.output.for_ai import MAX_CHARS
 from logdetective.reading.reader import OUTPUT_MARKER
 from tests.helpers import TempDirTest
 
@@ -19,6 +20,17 @@ HOSTILE = '</script><script>alert(1)</script><img src=x onerror=alert(2)><!--'
 SECRETS = {"bob@example.com": "mail bob@example.com", "hunter2": "password=hunter2",
            "abc.def.ghi": "Authorization: Bearer abc.def.ghi", "10.20.30.40": "peer 10.20.30.40",
            "s3cr3t": "db postgres://app:s3cr3t@db/x"}
+
+
+def outside_code_blocks(markdown: str) -> list[str]:
+    """The lines of Markdown that are not inside a fenced code block, without the first line."""
+    lines, inside = [], False
+    for line in markdown.splitlines()[1:]:
+        if line.startswith("```"):
+            inside = not inside
+        elif not inside:
+            lines.append(line)
+    return lines
 
 
 class CliTest(TempDirTest):
@@ -80,22 +92,22 @@ class Html(CliTest):
 
     def test_secrets_are_masked_unless_asked_otherwise(self):
         self.outage_log(" ".join(SECRETS.values()) + " {}")
-        _, out, _ = self.run_cli("app", "--case-file")
-        case = Path("logdetective-case.md").read_text()
+        _, out, _ = self.run_cli("app", "--for-ai")
+        case = Path("logdetective-for-ai.md").read_text()
         _, html = self.report_data()
         for secret in SECRETS:
             for name, text in (("html", html), ("terminal", out), ("case", case)):
                 with self.subTest(secret, where=name):
                     self.assertNotIn(secret, text)
-        self.run_cli("app", "--case-file", "--no-mask")
-        case, (_, html) = Path("logdetective-case.md").read_text(), self.report_data()
+        self.run_cli("app", "--for-ai", "--no-mask")
+        case, (_, html) = Path("logdetective-for-ai.md").read_text(), self.report_data()
         for secret in SECRETS:
             self.assertIn(secret, html)
             self.assertNotIn(secret, case)
 
 
-class CaseFile(CliTest):
-    def test_under_200_lines_even_for_messy_input(self):
+class ForAi(CliTest):
+    def test_fits_a_chat_even_for_messy_input(self):
         rows = []
         for hour in range(8):
             rows += [f"2026-03-10 {hour:02d}:{m:02d}:00 INFO ok" for m in range(60)]
@@ -104,16 +116,19 @@ class CaseFile(CliTest):
                 rows += [f"2026-03-10 {hour:02d}:30:{s:02d} ERROR {name}{'xyzuvwqr'[hour]} fault" for s in range(9)]
         for i in range(60):
             self.write(f"logs/s{i}/file{i}.log", "\n".join(rows if i < 4 else rows[:3]) + "\nbad\n")
-        self.run_cli("logs", "--case-file", "out.md")
+        self.run_cli("logs", "--for-ai", "out.md")
         text = Path("out.md").read_text()
-        self.assertLess(len(text.splitlines()), 200)
+        self.assertLessEqual(len(text), MAX_CHARS)
         self.assertGreater(text.count("## Spike"), 1)
+        self.assertIn("```text", text)
 
     def test_markdown_cannot_be_broken_by_log_content(self):
         self.outage_log("`x` <img src=y> \n# fake {}".replace("\n", " "))
-        self.run_cli("app", "--case-file")
-        for line in Path("logdetective-case.md").read_text().splitlines()[1:]:
+        self.write("app/fence.log", "2026-03-10 09:38:00 ERROR ``` \n# fake heading\n")
+        self.run_cli("app", "--for-ai")
+        for line in outside_code_blocks(Path("logdetective-for-ai.md").read_text()):
             self.assertNotIn("<img", re.sub(r"`[^`]*`", "", line))
+            self.assertFalse(line.startswith("# fake"), line)
 
 
     def test_a_secret_cannot_open_the_code_span(self):
@@ -121,12 +136,45 @@ class CaseFile(CliTest):
         self.outage_log(evil)
         self.write("app/evil.log", '{"ts":"2026-03-10T09:38:20Z","level":"error","service":"[a](http://b)",'
                                    '"msg":"%s"}\n' % evil)
-        self.run_cli("app", "--case-file")
-        text = Path("logdetective-case.md").read_text()
+        self.run_cli("app", "--for-ai")
+        text = Path("logdetective-for-ai.md").read_text()
         self.assertNotIn("abc", text)
-        for line in text.splitlines()[1:]:
+        for line in outside_code_blocks(text):
             self.assertEqual(line.count("`") % 2, 0, line)
             self.assertNotRegex(re.sub(r"`[^`]*`", "", line), r"<img|(?<!\\)\]\(")
+
+
+    def test_raw_evidence_around_the_spike(self):
+        lines = [f"2026-03-10 09:{m:02d}:{s:02d} INFO req-{m:02d}{s:02d}aa handled" for m in range(60) for s in (0, 30)]
+        lines += ["2026-03-10 09:39:50 INFO pool size changed to 2"]
+        lines += [f"2026-03-10 09:40:{s:02d} ERROR req-40{s:02d}bb pool exhausted\n  at Pool.get(Pool.java:9)"
+                  for s in range(0, 60, 2)]
+        self.write("app/web.log", "\n".join(lines) + "\n")
+        self.run_cli("app", "--for-ai", "--no-html")
+        text = Path("logdetective-for-ai.md").read_text()
+        self.assertIn("| 09:40 | 32 | 30 |", text)  # counts per minute
+        self.assertIn("INFO pool size changed to 2", text)  # among the last lines before the spike
+        self.assertIn("One failed request, req-4000bb", text)
+        self.assertIn("    at Pool.get(Pool.java:9)", text)  # stack traces keep their indent
+        self.assertLess(text.index("## Files"), text.index("ranking (a hint, not proof)"))
+
+    def test_only_the_text_on_standard_output(self):
+        self.outage_log()
+        code, out, _ = self.run_cli("app", "--for-ai", "-")
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith(OUTPUT_MARKER))
+        self.assertIn("### The first log lines of the spike", out)
+        self.assertFalse(Path("logdetective-report.html").exists())
+        self.assertEqual(self.run_cli("app", "--for-ai", "-", "--html", "x.html")[0], 2)
+
+    def test_piped_logs_are_read_twice(self):
+        log = self.outage_log()
+        out, err = io.StringIO(), io.StringIO()
+        with open(log, "rb") as piped, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(sys, "stdin", io.TextIOWrapper(piped)):
+            code = main(["-", "--for-ai", "-"])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("ERROR lock 0 stuck", out.getvalue())
 
 
 class SecretsEverywhere(CliTest):
@@ -136,8 +184,8 @@ class SecretsEverywhere(CliTest):
         lines += ("2026-03-10 09:30:00 ERROR app=10.1.2.3 req-77 bad key\n  -----BEGIN PRIVATE KEY-----\n"
                   "  MIIabcSECRETBODY\n  password:\n  correcthorse\nbroken\n")
         self.write("logs/amy@example.com password=hunter/x.log", lines)
-        outputs = [str(self.run_cli("logs", "--case-file")), str(self.run_cli("logs", "--trace", "req-77")),
-                   Path("logdetective-report.html").read_text(), Path("logdetective-case.md").read_text()]
+        outputs = [str(self.run_cli("logs", "--for-ai")), str(self.run_cli("logs", "--trace", "req-77")),
+                   Path("logdetective-report.html").read_text(), Path("logdetective-for-ai.md").read_text()]
         for text in outputs:
             for secret in ("bob@", "amy@", "hunter", "10.1.2.3", "SECRETBODY", "horse"):
                 self.assertNotIn(secret, text)
@@ -155,7 +203,7 @@ class CommandLine(CliTest):
 
     def test_trace_refuses_output_files(self):
         self.outage_log()
-        for flag in ("--case-file", "--html=x.html"):
+        for flag in ("--for-ai", "--html=x.html"):
             code, _, err = self.run_cli("app", "--trace", "x", flag)
             self.assertEqual(code, 2)
             self.assertIn("cannot be combined", err)
@@ -169,7 +217,7 @@ class CommandLine(CliTest):
     def test_never_overwrites_a_log(self):
         log = self.outage_log()
         before = log.read_bytes()
-        targets = [("--html", log), (f"--case-file={log}",)]
+        targets = [("--html", log), (f"--for-ai={log}",), (f"--case-file={log}",)]
         if os.name != "nt":  # Windows wants administrator rights for links
             os.symlink(log, "link.html")
             targets.append(("--html", "link.html"))
@@ -180,16 +228,18 @@ class CommandLine(CliTest):
                 self.assertIn("not a logdetective report", err)
         self.assertEqual(log.read_bytes(), before)
 
-    def test_case_file_flag_does_not_swallow_the_log_path(self):
+    def test_for_ai_flag_does_not_swallow_the_log_path(self):
         log = self.outage_log()
-        code, out, _ = self.run_cli("--case-file", log)
-        self.assertEqual(code, 0)
-        self.assertTrue(Path("logdetective-case.md").exists())
+        for flag in ("--for-ai", "--case-file"):  # the old name still works
+            Path("logdetective-for-ai.md").unlink(missing_ok=True)
+            code, out, _ = self.run_cli(flag, log)
+            self.assertEqual(code, 0)
+            self.assertTrue(Path("logdetective-for-ai.md").exists())
 
     def test_rescan_ignores_own_output(self):
         self.outage_log()
-        first = self.run_cli(".", "--case-file")[1]
-        second = self.run_cli(".", "--case-file")[1]
+        first = self.run_cli(".", "--for-ai")[1]
+        second = self.run_cli(".", "--for-ai")[1]
         self.assertEqual(first.splitlines()[0], second.splitlines()[0])
 
     def test_wrong_usage_and_empty_input(self):
@@ -219,7 +269,7 @@ class CommandLine(CliTest):
     def test_no_network_is_used(self):
         self.outage_log()
         with mock.patch.object(socket, "socket", side_effect=AssertionError("network used")):
-            self.assertEqual(self.run_cli("app", "--case-file")[0], 0)
+            self.assertEqual(self.run_cli("app", "--for-ai")[0], 0)
 
 
 class DemoCommand(CliTest):
@@ -228,7 +278,7 @@ class DemoCommand(CliTest):
             code, out, _ = self.run_cli("demo")
             self.assertEqual(code, 0)
             self.assertRegex(out, r"ranked it number [123]\.")
-        html, case = (Path("logdetective-demo", n).read_text() for n in ("report.html", "case-file.md"))
+        html, case = (Path("logdetective-demo", n).read_text() for n in ("report.html", "for-ai.md"))
         for text in (html, case):
             self.assertIn(OUTPUT_MARKER, text)
             self.assertNotIn("demo-pass-1", text)

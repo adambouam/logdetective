@@ -343,8 +343,8 @@ class InTheWindow(SessionTest):
     def test_other_output_is_not_offered(self):
         self.assertNotIn("Add as logs", self.play("!" + python("print('just text')"), ENTER))
 
-    def test_a_secret_in_the_command_is_masked_in_the_case_file(self):
-        self.play(self.log_command() + " password=hunter2secret", ENTER, ENTER, "/case", ENTER)
+    def test_a_secret_in_the_command_is_masked_in_the_text_for_an_ai(self):
+        self.play(self.log_command() + " password=hunter2secret", ENTER, ENTER, "/copy ai out.md", ENTER)
         files = [p.read_text(encoding="utf-8") for p in self.dir.glob("*.md")]
         self.assertTrue(files)
         self.assertNotIn("hunter2secret", "".join(files))
@@ -478,7 +478,8 @@ class InTheWindow(SessionTest):
         self.assertEqual(self.shell.case.timeline.count, 70)
 
     def test_a_secret_in_an_option_is_in_no_report(self):
-        self.play(self.log_command() + " -u admin:hunter2secret", ENTER, ENTER, "/case", ENTER, "/report", ENTER)
+        self.play(self.log_command() + " -u admin:hunter2secret", ENTER, ENTER, "/copy ai out.md", ENTER,
+                  "/report", ENTER)
         files = [p.read_text(encoding="utf-8") for p in (*self.dir.glob("*.md"), *self.dir.glob("*.html"))]
         self.assertEqual(len(files), 2)
         self.assertNotIn("hunter2secret", "".join(files))

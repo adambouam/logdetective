@@ -2,6 +2,15 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
+## Next
+
+- **Copy for AI** takes the place of the case file. The button, or `/copy ai`, copies the evidence to paste into a
+  chat with an AI assistant: counts per minute, raw log lines before and during each spike, one failed request
+  through all files, and the new messages, with logdetective's ranking last as a hint. logdetective itself still
+  sends nothing anywhere.
+- `/copy ai FILE.md` saves it as a file, `--for-ai` writes it from the command line, and `--for-ai -` prints only
+  that. `--case-file` still works and does the same; `/case` is gone.
+
 ## 1.6.0 (2026-12-26)
 
 - `/remote me@my-vm` works on another machine over SSH, with nothing installed there: `!` commands, `!cd`, paths and

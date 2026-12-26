@@ -319,7 +319,7 @@ class SystemJournal(SessionTest):
 
     def test_over_ssh_a_saved_file_comes_with_its_copy_command(self):
         with mock.patch.dict(os.environ, {"SSH_CONNECTION": "9.9.9.9 5 10.0.0.5 22"}):
-            self.play("/case", ENTER, paths=self.demo_logs())
+            self.play("/copy ai out.md", ENTER, paths=self.demo_logs())
         self.assertIn("@10.0.0.5:", self.results)
         self.assertIn("scp ", self.terminal.text)
 
@@ -336,7 +336,6 @@ class EveryCommand(SessionTest):
         names = [n for n in self.shell_commands() if n not in ("exit", "new", "demo")]
         self.play(*(f"/{name}\r" for name in names), paths=["logs"])
         self.assertTrue(Path("logdetective-report.html").exists())
-        self.assertTrue(Path("logdetective-case.md").exists())
         self.assertEqual(self.opened, [Path("logdetective-report.html")])
 
     def shell_commands(self):
@@ -355,7 +354,7 @@ class Mistakes(SessionTest):
         self.demo_logs()
         log = Path("logs/gateway.log")
         before = log.read_bytes()
-        self.play("/report logs/gateway.log", ENTER, "/case logs/gateway.log", ENTER, paths=["logs"])
+        self.play("/report logs/gateway.log", ENTER, "/copy ai logs/gateway.log", ENTER, paths=["logs"])
         self.assertEqual(self.results.count("is not a logdetective report"), 2)
         self.assertEqual(log.read_bytes(), before)
 
@@ -637,15 +636,17 @@ class FullWindow(SessionTest):
         self.assertLess(max(waits), 0.5)
 
     def test_copy_takes_the_whole_last_result(self):
-        self.play("/copy", ENTER, "/copy", ENTER, "/case", ENTER, "/copy", ENTER, paths=self.demo_logs(), columns=50)
-        overview, again, case = self.copied
+        self.play("/copy", ENTER, "/copy", ENTER, "/copy ai", ENTER, "/copy", ENTER, paths=self.demo_logs(),
+                  columns=50)
+        overview, again, for_ai, after = self.copied
         self.assertEqual(overview, again)
         self.assertTrue(overview.startswith("Read 39,111 entries from 3 sources, 3,373 errors, 20"))
         self.assertIn("[75] INFO  payments: configuration reloaded", overview)
-        self.assertIn("Case file written", case)
+        self.assertIn("# Outage logs for an AI assistant", for_ai)
+        self.assertEqual(after, overview)  # /copy ai leaves the last result alone
 
     def test_leaving_repeats_what_matters(self):
-        self.play("/case", ENTER, "/exit", ENTER, paths=self.demo_logs())
+        self.play("/copy ai saved.md", ENTER, "/exit", ENTER, paths=self.demo_logs())
         after = self.terminal.text
         self.assertIn("39,111 entries, 1 error spike", after)
         self.assertIn("[75] payments: configuration reloaded", after)

@@ -14,7 +14,7 @@ Claude agents develop and maintain this project. The owner decides what is built
 - **Bad input never crashes a scan.** Count what was skipped, and say why.
 - **Memory stays bounded**, whatever the size of the logs: counts and a few samples, never all entries.
 - **Log content is hostile.** Escape it in HTML, strip control characters in the terminal, and never run it.
-- **Secrets are masked** in the case file, always, and in the HTML report and on screen unless `--no-mask`.
+- **Secrets are masked** in the text for an AI, always, and in the HTML report and on screen unless `--no-mask`.
 - **The known cause stays in the top 3** suspects of the demo and of all generated logs.
 - **No new dependencies.** The standard library, plus the two wheels in `vendor/` for the window.
 

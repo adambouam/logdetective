@@ -1,4 +1,4 @@
-"""Write results: terminal summary, HTML report and Markdown case file."""
+"""Write results: terminal summary and HTML report, and helpers for Markdown."""
 
 from __future__ import annotations
 
@@ -9,14 +9,13 @@ import tempfile
 from importlib import resources
 from pathlib import Path
 
-from logdetective.finding.analysis import Analysis, Spike, duration
+from logdetective.finding.analysis import Analysis, duration
 from logdetective.finding.timeline import Timeline, rebucket
 from logdetective.reading.reader import ERROR_LEVELS, LEVELS, OUTPUT_MARKER, FileStats
 from logdetective.reading.timestamps import format_utc
 from logdetective.redact import redact
 
 MAX_HTML_PATTERNS = 1000
-MAX_CASE_LINES = 199
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
 
@@ -204,7 +203,7 @@ def terminal_summary(timeline: Timeline, analysis: Analysis, stats: list[FileSta
     return "\n".join(out)
 
 
-# ---------------------------------------------------------------- Markdown case file
+# ---------------------------------------------------------------- Markdown
 
 def _plain(text: str) -> str:
     """Log-derived words outside a code span, unable to form links, images or HTML."""
@@ -214,58 +213,3 @@ def _plain(text: str) -> str:
 def _code(text: str, limit: int = 300) -> str:
     text = redact(clean(text.removesuffix(" ..."))).replace("`", "'")
     return "`" + (text[:limit - 3] + "..." if len(text) > limit else text) + "`"
-
-
-def case_file(timeline: Timeline, analysis: Analysis, stats: list[FileStats]) -> str:
-    """A short summary to share. Secrets, e-mails and IPs are always masked here."""
-    first = min(p.first for p in timeline.patterns.values())
-    last = max(p.last for p in timeline.patterns.values())
-    out = [OUTPUT_MARKER, "# Outage case file", "",
-           f"- Period: {format_utc(first)} to {format_utc(last)} UTC",
-           f"- Entries: {timeline.count:,}, of which {count_errors(timeline):,} errors",
-           f"- Lines skipped: {sum(s.skipped for s in stats):,}",
-           f"- Error spikes: {len(analysis.spikes)}"]
-    out += [f"- Note: {note}" for note in filter(None, [*analysis.notes, zone_note(stats)])]
-    # Fewer details per spike when there are many, to stay within the line limit.
-    detail = 5 if len(analysis.spikes) <= 2 else 3
-    for number, spike in enumerate(analysis.spikes, 1):
-        out += _case_spike(number, spike, detail)
-    if not analysis.spikes:
-        out += ["", "No error spike was found. Most frequent errors:", ""]
-        errors = sorted((p for p in timeline.patterns.values() if p.is_error),
-                        key=lambda p: -p.count)
-        out += [f"- {p.count:,} x {_code(p.service, 60)} {_code(p.template)}" for p in errors[:10]]
-    out += ["", "## Files", ""]
-    for s in stats[:20]:
-        remarks = file_remarks(s)
-        out.append(f"- {_code(s.path)}: {s.entries:,} entries" + (f" ({_plain(remarks)})" if remarks else ""))
-    if len(stats) > 20:
-        out.append(f"- ... and {len(stats) - 20} more files")
-    out += ["", "Suspects are ranked by timing and wording. They are leads to check, not proof."]
-    if len(out) > MAX_CASE_LINES:
-        out = out[:MAX_CASE_LINES - 1] + ["(shortened)"]
-    return "\n".join(out) + "\n"  # every value above was masked before it was formatted
-
-
-def _case_spike(number: int, spike: Spike, detail: int) -> list[str]:
-    out = ["", f"## Spike {number}: {format_utc(spike.onset)} UTC", "",
-           f"- Duration: {duration(spike.end - spike.onset)}",
-           f"- Errors: {spike.errors:,}"]
-    if spike.services:
-        out.append("- Order of failure: " + ", ".join(
-            f"{_code(name, 60)} at {format_utc(at)[11:]} ({n:,} errors)"
-            for name, at, n in spike.services[:8]))
-    out += ["", "### Suspects", ""]
-    if not spike.suspects:
-        out.append("No new message pattern appeared shortly before this spike.")
-    for rank, s in enumerate(spike.suspects[:detail], 1):
-        p = s.pattern
-        out += [f"{rank}. **{s.score}/100** {p.level} {_code(p.service, 60)} at {format_utc(s.first)}",
-                f"   - Pattern: {_code(s.template)}",
-                f"   - Why: {_plain('; '.join(s.reasons))}",
-                f"   - Sample: {_code(s.sample.text, 400)}",
-                f"   - Source: {_code(s.sample.path)} line {s.sample.line}"]
-    out += ["", "### Most frequent errors", ""]
-    out += [f"- {n:,} x {_code(p.service, 60)} {_code(p.template)}"
-            for p, n in spike.top_errors[:detail]]
-    return out

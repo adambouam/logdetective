@@ -126,7 +126,7 @@ class JournalCommand(InFolder):
 
     def test_command_line(self):
         self.outage()
-        code, out, err = run("--journal", "2h", "--case-file")
+        code, out, err = run("--journal", "2h", "--for-ai")
         self.assertEqual(code, 0, err)
         self.assertIn("1. ", out)
         self.assertIn("pool config changed", out)

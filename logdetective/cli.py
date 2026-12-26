@@ -12,18 +12,20 @@ from pathlib import Path
 
 from logdetective import __version__
 from logdetective.finding.analysis import analyse
+from logdetective.finding.evidence import gather
 from logdetective.finding.timeline import Timeline
 from logdetective.finding.trace import find_trace, masked_lines
 from logdetective.output import hints
-from logdetective.output.report import (OutputError, case_file, check_output, clean, html_report,
-                                        terminal_summary, write_output)
+from logdetective.output.for_ai import for_ai
+from logdetective.output.report import (OutputError, check_output, clean, html_report, terminal_summary,
+                                        write_output)
 from logdetective.reading import journal
 from logdetective.reading.reader import OUTPUT_MARKER, LogReader, find_files
 from logdetective.reading.timestamps import format_utc, parse_tz
 from logdetective.redact import redact
 
 DEFAULT_HTML = "logdetective-report.html"
-DEFAULT_CASE = "logdetective-case.md"
+DEFAULT_AI = "logdetective-for-ai.md"
 DEMO_FOLDER = "logdetective-demo"
 STDIN, STDIN_NAME = "-", "piped logs"
 
@@ -58,13 +60,13 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _fill_in_defaults(argv: list[str]) -> list[str]:
-    """Let --case-file and --journal stand alone: "--case-file app.log" must not take app.log as
-    output, nor "--journal app.log" as a period."""
+    """Let --for-ai and --journal stand alone: "--for-ai app.log" must not take app.log as
+    output, nor "--journal app.log" as a period. --case-file is the old name of --for-ai."""
     result = []
     for i, arg in enumerate(argv):
         following = argv[i + 1] if i + 1 < len(argv) else ""
-        if arg == "--case-file" and not following.lower().endswith(".md"):
-            arg = f"--case-file={DEFAULT_CASE}"
+        if arg in ("--for-ai", "--case-file") and not (following.lower().endswith(".md") or following == "-"):
+            arg = f"--for-ai={DEFAULT_AI}"
         if arg == "--journal" and not journal.PERIOD.fullmatch(following):
             arg = f"--journal={journal.DEFAULT_PERIOD}"
         result.append(arg)
@@ -73,13 +75,15 @@ def _fill_in_defaults(argv: list[str]) -> list[str]:
 
 def _wants_session(parser, args) -> bool:
     """Interactive when asked for, or when called without paths in a terminal."""
-    one_shot = args.trace or args.case_file or args.no_html or args.html != DEFAULT_HTML
-    if args.trace and (args.case_file or args.html != DEFAULT_HTML):
+    one_shot = args.trace or args.for_ai or args.no_html or args.html != DEFAULT_HTML
+    if args.trace and (args.for_ai or args.html != DEFAULT_HTML):
         parser.error("--trace only prints to the terminal; it cannot be combined with "
-                     "--case-file or --html")
+                     "--for-ai or --html")
+    if args.for_ai == "-" and args.html != DEFAULT_HTML:
+        parser.error("--for-ai - prints only the text for the AI; it cannot be combined with --html")
     if args.interactive:
         if one_shot:
-            parser.error("--interactive cannot be combined with --trace, --case-file, --html "
+            parser.error("--interactive cannot be combined with --trace, --for-ai, --html "
                          "or --no-html")
         return True
     if args.paths or args.journal:
@@ -158,8 +162,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--html", metavar="FILE", default=DEFAULT_HTML,
                         help="where to write the HTML report (default: %(default)s)")
     parser.add_argument("--no-html", action="store_true", help="do not write the HTML report")
-    parser.add_argument("--case-file", metavar="FILE.md",
-                        help=f"also write a short Markdown summary (default name: {DEFAULT_CASE})")
+    parser.add_argument("--for-ai", metavar="FILE.md",
+                        help="also write the evidence as Markdown to paste into an AI chat, always masked "
+                             f"(default name: {DEFAULT_AI}); - prints only that")
+    parser.add_argument("--case-file", dest="for_ai", help=argparse.SUPPRESS)  # the old name of --for-ai
     parser.add_argument("--tz", default="UTC", type=_tz, metavar="ZONE",
                         help="zone of timestamps that name none, e.g. +02:00 or Europe/Paris "
                              "(default: UTC)")
@@ -167,7 +173,7 @@ def _parser() -> argparse.ArgumentParser:
                         help="how long before a spike to look for causes (default: 15)")
     parser.add_argument("--no-mask", action="store_true",
                         help="show secrets, e-mails and IPs on screen and in the HTML report; "
-                             "the case file always masks them")
+                             "the text for an AI always masks them")
     parser.add_argument("--version", action="version", version=f"logdetective {__version__}")
     return parser
 
@@ -197,9 +203,9 @@ def _minutes(value: str) -> float:
 
 
 def run(args) -> int:
-    html = None if args.no_html or args.trace else Path(args.html)
-    case = Path(args.case_file) if args.case_file and not args.trace else None
-    for path in filter(None, (html, case)):  # find out before a long scan, not after it
+    ai = None if args.trace else args.for_ai  # a path, "-" for the terminal, or None
+    html = None if args.no_html or args.trace or ai == "-" else Path(args.html)
+    for path in filter(None, (html, ai and ai != "-" and Path(ai))):  # find out before a long scan, not after it
         check_output(path)
     files, warnings = find_files([p for p in args.paths if p != STDIN])
     for warning in warnings:
@@ -207,19 +213,30 @@ def run(args) -> int:
     if not (files or args.journal or STDIN in args.paths):
         print("logdetective: no files to read", file=sys.stderr)
         return 2
-    reader = LogReader(args.tz, _progress if sys.stderr.isatty() else None)
+    with tempfile.TemporaryFile() as copy:
+        keep_copy = STDIN in args.paths and ai  # the text for an AI reads the logs twice
+        if keep_copy:
+            shutil.copyfileobj(sys.stdin.buffer, copy)
 
-    def entries():
-        yield from reader.read(files)
-        if args.journal:
-            yield from reader.read_journal(args.journal)
-        if STDIN in args.paths:
-            yield from reader.read_stream(sys.stdin.buffer, STDIN_NAME)
+        def entries(reader):
+            yield from reader.read(files)
+            if args.journal:
+                yield from reader.read_journal(args.journal)
+            if keep_copy:
+                copy.seek(0)
+                with open(os.dup(copy.fileno()), "rb") as stream:
+                    yield from reader.read_stream(stream, STDIN_NAME)
+            elif STDIN in args.paths:
+                yield from reader.read_stream(sys.stdin.buffer, STDIN_NAME)
 
-    if args.trace:
-        code = _trace(reader, entries(), args.trace, not args.no_mask)
-    else:
-        _, _, code = _investigate(reader, entries(), args.lookback * 60, not args.no_mask, html, case)
+        progress = _progress if sys.stderr.isatty() else None
+        reader = LogReader(args.tz, progress)
+        if args.trace:
+            code = _trace(reader, entries(reader), args.trace, not args.no_mask)
+        else:
+            again = (lambda: entries(LogReader(args.tz, progress))) if ai else None
+            _, _, code = _investigate(reader, entries(reader), args.lookback * 60, not args.no_mask, html, ai,
+                                      again)
     hint = hints.access(reader.stats, warnings, args.command)
     if hint:
         print(f"\n{clean(hint)}", file=sys.stderr)
@@ -236,7 +253,9 @@ def _end_progress(reader: LogReader) -> None:
         print("\r\x1b[K", end="", file=sys.stderr, flush=True)
 
 
-def _investigate(reader, entries, lookback, hide_secrets, html, case):
+def _investigate(reader, entries, lookback, hide_secrets, html, ai, again=None):
+    """`ai` is where the text for an AI goes: a path, "-" for the terminal only, or None. `again` reads the
+    logs a second time for it."""
     timeline = Timeline(hide_secrets)
     for entry in entries:
         timeline.add(entry)
@@ -247,16 +266,21 @@ def _investigate(reader, entries, lookback, hide_secrets, html, case):
         for s in reader.stats[:20]:
             print(f"  {clean(timeline.hide(s.path))}: {s.problem or f'{s.lines} lines, {s.skipped} skipped'}")
         return timeline, None, 2
+    text = ai and _for_ai(timeline, analysis, reader.stats, lookback, again)
+    if ai == "-":
+        print(text, end="")
+        return timeline, analysis, 0
     width = shutil.get_terminal_size((100, 24)).columns
     print(terminal_summary(timeline, analysis, reader.stats, width))
     print()
     if html:
         write_output(html, html_report(timeline, analysis, reader.stats, lookback))
         print(f"HTML report: {html}")
-    if case:
-        write_output(case, case_file(timeline, analysis, reader.stats))
-        print(f"Case file:   {case}")
-    command = hints.fetch([path for path in (html, case) if path])
+    ai = ai and Path(ai)
+    if ai:
+        write_output(ai, text)
+        print(f"For an AI:   {ai}  (paste it into a chat; masking is best effort, so read it first)")
+    command = hints.fetch([path for path in (html, ai) if path])
     if command:
         print(f"To copy to your computer, run there: {command}")
     return timeline, analysis, 0
@@ -291,6 +315,13 @@ def _trace(reader: LogReader, entries, trace_id: str, hide_secrets: bool) -> int
     return 0
 
 
+def _for_ai(timeline, analysis, stats, lookback, again) -> str:
+    evidence = gather(again(), analysis.spikes, lookback)
+    if sys.stderr.isatty():
+        print("\r\x1b[K", end="", file=sys.stderr, flush=True)
+    return for_ai(timeline, analysis, stats, evidence)
+
+
 def create_demo(folder: Path, seed: int = 7):
     from logdetective import demo
 
@@ -323,7 +354,7 @@ def run_demo(argv: list[str]) -> int:
     reader = LogReader(on_progress=_progress if sys.stderr.isatty() else None)
     files, _ = find_files([str(folder / "logs")])
     _, analysis, code = _investigate(reader, reader.read(files), 15 * 60, True, folder / "report.html",
-                                     folder / "case-file.md")
+                                     folder / "for-ai.md", lambda: LogReader().read(files))
     if code:
         return code
     rank = demo.rank_of_cause(analysis.spikes)
