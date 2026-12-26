@@ -2,7 +2,7 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
-## Next
+## 1.12.1 (2026-12-26)
 
 - **A crash right after a harmless message is an error again.** Version 1.12.0 took a Go panic, an uncaught error of
   Node or a Python traceback in the logs of a container for a part of the `INFO` line above it, so a whole outage could
