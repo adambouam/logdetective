@@ -28,7 +28,8 @@ from logdetective.finding.analysis import Suspect
 from logdetective.finding.timeline import Pattern
 from logdetective.output import hints
 from logdetective.output.report import OutputError, check_output, clean
-from logdetective.reading import journal
+from logdetective.reading import docker, journal
+from logdetective.reading.docker import Container
 from logdetective.reading.remote import Machine, known_machines
 from logdetective.reading.timestamps import format_utc, parse_tz
 from logdetective.window import fun, shell
@@ -86,6 +87,7 @@ class Shell:
         self.commands = {c.name: c for c in (
             Command("scan", "PATH", "Load a file, folder or glob", self.cmd_scan),
             Command("journal", "[PERIOD]", "Load the system journal, such as 2h, 7d or boot", self.cmd_journal),
+            Command("docker", "[NAME [PERIOD]]", "Load the logs of containers, such as shop 2h", self.cmd_docker),
             Command("remote", "[USER@HOST]", "Run commands and read logs there; off comes back", self.cmd_remote),
             Command("suspects", "", "What probably caused the outage", self.cmd_suspects),
             Command("errors", "", "Most frequent errors", lambda _: self.list_patterns(True)),
@@ -506,6 +508,48 @@ class Shell:
                    ("Last 7 days", "7d"), ("Since the last start of this machine", "boot"))
         return Menu("How much of the system journal?", [
             option(text, lambda p=p: self.cmd_journal(p)) for text, p in choices])
+
+    def cmd_docker(self, argument: str) -> Menu | None:
+        """Load containers by name, project or service. What is missing is asked."""
+        *names, last = argument.split() or [""]
+        period = last if last.lower() == "all" or journal.PERIOD.fullmatch(last) else ""
+        names += [] if period else [last] if last else []
+        if period:
+            docker.since(period.lower())  # complain before anything is asked
+        self.reconnect()
+        with self._scanning(fun.LISTING):
+            found = docker.containers(self.machine)
+        if not found:
+            raise ValueError(f"There are no containers on {self.machine.label if self.machine else 'this computer'}.")
+        if not names:
+            return self.choose_containers(found, period)
+        chosen, unknown = {}, []
+        for name in names:
+            meant = docker.named(name, found)
+            chosen |= {c.name: c for c in meant}
+            unknown += [] if meant else [name]
+        if unknown:
+            raise ValueError(f"No container, project or service is named {', '.join(unknown)}. /docker lists them.")
+        return self.load_containers(list(chosen.values()), period)
+
+    def choose_containers(self, found: list[Container], period: str) -> Menu:
+        projects = {c.project: [other for other in found if other.project == c.project] for c in found if c.project}
+        def item(name: str, about: str, chosen: list[Container]) -> Option:
+            shown = clean(name, 60)
+            about = clean(about, max(4, self.width - len(shown) - 12))
+            return Option([("", shown), ("class:dim", f"  {about}")], lambda: self.load_containers(chosen, period))
+        return Menu("Which containers?",
+                    [item(f"All of {name}", plural(len(of), "container"), of) for name, of in projects.items()
+                     if len(of) > 1] + [item(c.name, c.status, [c]) for c in found],
+                    self.main_buttons() if self.case.loaded else self.home().buttons)
+
+    def load_containers(self, chosen: list[Container], period: str) -> Menu | None:
+        if period:
+            start = docker.since(period.lower(), self.machine)
+            return self.load(lambda: self.case.add_docker(chosen, start, self.machine))
+        choices = (("Last hour", "1h"), ("Last 6 hours", "6h"), ("Last 24 hours", "24h"), ("Last 7 days", "7d"),
+                   ("Everything", "all"))
+        return Menu("How far back?", [option(text, lambda p=p: self.load_containers(chosen, p)) for text, p in choices])
 
     def cmd_suspects(self, _: str) -> Menu | None:
         if not self.case.stats:

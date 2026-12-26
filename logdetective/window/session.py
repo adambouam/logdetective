@@ -24,6 +24,7 @@ from logdetective.output.report import (clean, count_errors, file_remarks, html_
                                         zone_note)
 from logdetective.reading import journal
 from logdetective.reading.reader import ERROR_LEVELS, LEVELS, Entry, FileStats, LogReader, find_files
+from logdetective.reading.docker import Container, Logs
 from logdetective.reading.remote import Files, Machine
 from logdetective.reading.timestamps import TimeParser, format_utc
 from logdetective.redact import redact
@@ -59,6 +60,7 @@ class Investigation:
         # its source again from the start.
         self.sources: list[Source] = []
         self.given: list[str] = []  # the paths as the user wrote them
+        self._containers: set[tuple[str, str]] = set()  # machine and name, of all containers read
         self._remote: set[tuple[str, str]] = set()  # machine and file, of all files read from machines
         self._forget_results()
         self.reset_filters()
@@ -149,6 +151,20 @@ class Investigation:
         messages = self.add([], [lambda reader: reader.read_journal(chosen)])
         hint = hints.access_there(self.stats[-1:])
         return messages + ([hint] if hint else [])
+
+    def add_docker(self, chosen: list[Container], start: str, machine: Machine | None = None) -> list[str]:
+        place = machine.label if machine else ""
+        new = [c for c in chosen if (place, c.name) not in self._containers]
+        messages = []
+        if len(new) < len(chosen):
+            messages.append(f"{len(chosen) - len(new)} already loaded. /reload reads them again.")
+        if new:
+            before = len(self.stats)
+            messages += self.add([], [Logs(tuple(new), start, machine).read])
+            unread = {s.path for s in self.stats[before:] if s.failed and not s.entries}
+            self._containers |= {(place, c.name) for c in new if Logs((), "", machine).name(c) not in unread}
+            messages += [f"{s.path}: {s.problem}" for s in self.stats[before:] if s.failed and not s.lost]
+        return messages
 
     def arguments(self) -> list[str]:
         """The command line that opens the same logs again."""

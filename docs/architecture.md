@@ -24,6 +24,7 @@ sample lines per pattern stay. That is why tracing a request reads the files aga
 | `reading/timestamps.py` | `TimeParser`, one per file, remembers which format worked last |
 | `reading/reader.py` | `LogReader`: opens files, joins stack traces, understands all formats, counts bad lines |
 | `reading/journal.py` | the systemd journal |
+| `reading/docker.py` | the list of containers, and `Logs`: what they print as a source |
 | `reading/remote.py` | `Machine`: a connection through the user's `ssh`; `Files`: logs there as a source |
 | `reading/grep.py` | takes off the file names and line numbers that `grep` adds |
 | `finding/grouping.py` | masking and grouping, after the Drain algorithm |

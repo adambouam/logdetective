@@ -63,6 +63,7 @@ READING = ["Dusting for fingerprints", "Collecting evidence", "Interviewing the 
            "Checking alibis", "Following the paper trail", "Reading between the lines"]
 RANKING, TRACING, PACKING = "Lining up the suspects", "Tailing the request", "Bagging the evidence"
 CONNECTING, MOVING = "Connecting", "Changing the folder"  # on another machine
+LISTING = "Looking for containers"
 VERB_SECONDS = 9  # before the next verb: time for two passes of the light
 
 SHINE_SPEED = 8  # letters per second

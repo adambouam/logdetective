@@ -57,6 +57,10 @@ def available() -> bool:
     return shutil.which("journalctl") is not None
 
 
+def seconds(match: re.Match) -> float:
+    return float(match[1]) * _SECONDS[match[2].lower()]
+
+
 def period(text: str, machine: Machine | None = None) -> Journal:
     """'30m', '2h', '7d' or 'boot' (since the machine started)."""
     match = PERIOD.fullmatch(text.strip())
@@ -67,9 +71,8 @@ def period(text: str, machine: Machine | None = None) -> Journal:
     until = f"--until=@{int(now) + 1}"
     if not match[1]:
         return Journal(f"{where}system journal (this boot)", ("--boot", until), machine)
-    seconds = float(match[1]) * _SECONDS[match[2].lower()]
     return Journal(f"{where}system journal (last {match[1]}{match[2].lower()})",
-                   (f"--since=@{max(0, int(now - seconds))}", until), machine)
+                   (f"--since=@{max(0, int(now - seconds(match)))}", until), machine)
 
 
 def service_of(data: dict) -> str:

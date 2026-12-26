@@ -76,6 +76,15 @@ The model is Claude Code: full window, input box always at the bottom, buttons t
   load files. `/scan` takes whatever exists.
 - **Tab does not complete names of files there**, because each press would ask the network.
 
+### Docker
+
+- **Only `docker ps` and `docker logs` are ever run.** Both only read. Nothing in logdetective may start, stop or change
+  a container.
+- **A whole Compose project comes first in the list,** because an outage usually crosses services.
+- **Stopped containers are listed,** since one that crashed may hold the cause.
+- **No end is given to `docker logs`,** unlike the journal: reading again gets newer lines, as with files.
+- Not built yet: Podman, Kubernetes, and an option for scripts. `docker logs -t shop | logdetective` works there.
+
 ### Shell commands
 
 - **A `!` must be typed.** A pasted one is refused, although Claude Code allows it, because people paste text

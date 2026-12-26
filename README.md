@@ -110,6 +110,25 @@ masked here, even with `--no-mask`. Masking is best effort, so read it before yo
 If the clipboard does not work, for example over SSH, `/copy ai notes.md` saves it as a file instead. In scripts:
 `logdetective logs/ --for-ai` writes `logdetective-for-ai.md`, and `--for-ai -` prints only the text.
 
+## Docker containers
+
+Type `/docker` in the window and choose a container, or all containers of a Compose project at once:
+
+```
+/docker                    choose from a list
+/docker shop 2h            the last 2 hours of the project shop
+/docker web db all         everything from two services or containers
+```
+
+- **Services keep their Compose names**, so the timeline says `web` and not `shop-web-1`.
+- **Stopped containers are listed too**, because one that crashed is worth reading. Deleted ones are gone, with their
+  logs. Compose deletes a container when it makes a new one, for example after an update.
+- **Only what a container prints** can be read, not log files inside it.
+- **`/reload` and tracing** read the containers again, with newer lines.
+- **After `/remote`** it means the containers of that machine. Nothing is installed there.
+- It runs your own `docker` program, and only `docker ps` and `docker logs`, which change nothing. Your user has to be
+  allowed to use Docker.
+
 ## On a VM or server
 
 Type `/remote` in the window. Nothing is installed or written there:
