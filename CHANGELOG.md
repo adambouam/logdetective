@@ -2,6 +2,10 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
+## Next
+
+- In the input box, the `!` of a shell command now takes the place of the `❯` instead of standing behind it.
+
 ## 1.7.0 (2026-12-26)
 
 - **Copy for AI** takes the place of the case file. The button, or `/copy ai`, copies the evidence to paste into a

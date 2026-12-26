@@ -48,7 +48,8 @@ What probably caused spike 1?
 - **Commands** start with `/`, and a unique beginning is enough: `/tr req-8f3a21bc`. `/help` lists
   them all. Useful ones: `/service payments`, `/level warn`, `/time 10:10-10:20`, `/reset`.
 - **Shell commands** start with `!`: `!ls -lh`, `!cd /var/log/shop`, `!grep -c refused *.log`. The input
-  box changes its color, the status line shows the current folder, and Ctrl+C stops a command. See below for what to know about them.
+  box changes its color and shows the `!` as its prompt, the status line shows the current folder, and
+  Ctrl+C stops a command. See below for what to know about them.
 - **More files** join the same timeline. `/new` starts over.
 - **Scrolling:** the mouse wheel, PgUp and PgDn, or Home and End. When more text follows below, a line
   above the choices says so; click it to jump to the end. The input box stays where it is, also during

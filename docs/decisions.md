@@ -73,6 +73,8 @@ The model is Claude Code: full window, input box always at the bottom, buttons t
 
 - **A `!` must be typed.** A pasted one is refused, although Claude Code allows it, because people paste text
   from logs here all the time. Completed file names are quoted for the same reason.
+- **The `!` takes the place of the `❯` in the input box**, as in Claude Code. It stays in the text, so history and Tab
+  work as before, and the cursor cannot go in front of it. Backspace right behind it leaves the shell mode.
 - **A completed earlier command needs a second Enter**, so the whole of it is seen before it runs.
 - **As root it asks once**, and a question belongs to one command only.
 - **No keyboard for commands.** Full-screen programs and password prompts need a normal terminal.

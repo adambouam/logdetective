@@ -501,7 +501,9 @@ class FullWindow(SessionTest):
             self.assertIn("\u2191\u2193 choose", screen)
         for screen in (typed, shell):
             self.assertIn("  1. ", screen)  # still there to click
-            self.assertEqual(screen.split("What probably")[-1].count("\u276f"), 1)  # only the input box
+        # Only the input box has one, and in the shell mode the ! takes its place.
+        self.assertEqual([s.split("What probably")[-1].count("\u276f") for s in (typed, shell)], [1, 0])
+        self.assertIn("\u2502 ! Type a shell command", shell)
         self.assertIn("Enter confirm  Tab complete  \u2191\u2193 history  Esc clear", typed)
 
     def test_there_is_some_space_around_the_choices(self):

@@ -12,7 +12,8 @@ from logdetective.window import shell
 from logdetective.reading.reader import LogReader
 from logdetective.redact import redact
 from tests.helpers import TempDirTest
-from tests.test_interactive import ENTER, ESC, SessionTest, paste  # makes the bundled packages importable
+# This also makes the bundled packages importable.
+from tests.test_interactive import BACKSPACE, ENTER, ESC, HOME, SessionTest, paste
 
 from logdetective.window.interactive import last_word, quoted
 from logdetective.window.screen import wrap
@@ -357,6 +358,14 @@ class InTheWindow(SessionTest):
         self.assertIn("\u256d\u2500 shell \u2500", empty)
         self.assertIn("Type a shell command", empty)
         self.assertIn("Enter run  Tab complete  Esc leave", typed)
+
+    def test_the_mark_takes_the_place_of_the_prompt(self):
+        self.play("!", "ls", HOME, "x", BACKSPACE, BACKSPACE, ESC)
+        def box(screen):
+            return next(row for row in screen.split("\n") if row.startswith("\u2502 ")).strip("\u2502 ")
+        self.assertEqual([box(s).split("  ")[0] for s in self.screens[1:-1]],
+                         ["! Type a shell command, such as ls -lh or cd logs", "! ls", "! ls", "! xls", "! ls",
+                          "\u276f ls"])  # deleting the mark leaves the shell mode and keeps the text
 
     def test_tab_completes_earlier_commands(self):
         first, second = (f"!echo {'long ' * 8}{word}" for word in ("one", "two"))

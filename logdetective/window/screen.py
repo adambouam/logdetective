@@ -28,7 +28,8 @@ from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import (ConditionalContainer, Dimension, HSplit, Layout, UIContent,
                                    UIControl, VSplit, Window)
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
-from prompt_toolkit.layout.processors import AfterInput
+from prompt_toolkit.layout.processors import AfterInput, Processor, Transformation
+from prompt_toolkit.layout.utils import explode_text_fragments
 from prompt_toolkit.mouse_events import MouseEventType
 from prompt_toolkit.output import ColorDepth
 from prompt_toolkit.styles import Style
@@ -231,6 +232,19 @@ class OutputPane(UIControl):
         return self.screen.wheel(event)
 
 
+class HideMark(Processor):
+    """Leaves the ! out of a shell command, because it stands in the place of the prompt."""
+
+    def __init__(self, screen: "Screen"):
+        self.screen = screen
+
+    def apply_transformation(self, given):
+        hidden = self.screen.mark_end()
+        return Transformation(explode_text_fragments(given.fragments)[hidden:],
+                              source_to_display=lambda at: max(0, at - hidden),
+                              display_to_source=lambda at: at + hidden)
+
+
 class Screen:
     def __init__(self, shell, input, output, completer, history):
         self.shell = shell
@@ -262,6 +276,7 @@ class Screen:
         self.buffer = Buffer(completer=completer, history=history, multiline=False,
                              complete_while_typing=Condition(lambda: self.buffer.text.startswith("/")))
         self.buffer.on_text_changed += lambda _: self._text_changed()
+        self.buffer.on_cursor_position_changed += lambda _: self._stay_behind_the_mark()
         self.app = self._application(input)
 
     # ------------------------------------------------------------ called by the shell's thread
@@ -399,8 +414,21 @@ class Screen:
     def in_shell_mode(self) -> bool:
         return self.buffer.text.lstrip().startswith("!")
 
+    def mark_end(self) -> int:
+        """Where the command starts in the text. The ! before it is shown as the prompt."""
+        return self.buffer.text.index("!") + 1 if self.in_shell_mode else 0
+
+    def _stay_behind_the_mark(self) -> None:
+        """Text typed in front of a ! that is not in the text on screen would end the shell mode."""
+        if self.buffer.cursor_position < self.mark_end():
+            self.buffer.cursor_position = self.mark_end()
+
+    def _prompt(self) -> list:
+        return self.fit([(self._box_style(), " ! ") if self.in_shell_mode else ("class:accent", " \u276f ")])
+
     def _text_changed(self) -> None:
         self.leaving = False
+        self._stay_behind_the_mark()
         if not self.in_shell_mode:
             self._mark_typed = False
         elif self.buffer.text.strip() in self.shell.typed_commands:  # from the history
@@ -638,7 +666,7 @@ class Screen:
         completing = Condition(self._is_completing)
         has_menu = Condition(lambda: bool(self.shell.menu.options) and not self.scanning)
         hint = AfterInput(lambda: [("class:dim", self.shell.input_hint() if self.buffer.text in ("", "!") else "")])
-        entry = BufferControl(self.buffer, input_processors=[hint])
+        entry = BufferControl(self.buffer, input_processors=[HideMark(self), hint])
 
         blank = FormattedTextControl(lambda: [("", " " * (self.width - 1), self.wheel)])
         root = HSplit([
@@ -651,7 +679,7 @@ class Screen:
                                  has_menu & ~completing),
             ConditionalContainer(Window(blank, height=1), Condition(self._has_room) & (has_menu | completing)),
             Window(FormattedTextControl(self._box_top), height=1, style=self._box_style),
-            VSplit([side(), Window(FormattedTextControl([("class:accent", symbol(" \u276f "))]), width=3),
+            VSplit([side(), Window(FormattedTextControl(self._prompt), width=3),
                     Window(entry, height=1), side()]),
             bottom(),
             Window(FormattedTextControl(self._status_line), height=1),

@@ -917,7 +917,7 @@ class Shell:
 
     def input_hint(self) -> str:
         if self.screen.in_shell_mode:
-            return " Type a shell command, such as ls -lh or cd logs"
+            return "Type a shell command, such as ls -lh or cd logs"
         return ("Type or paste a request ID" if self.waiting_for_id else
                 "Search, type a path there, or type /" if self.machine and self.case.loaded else
                 "Type a path there, ! and a command, or /" if self.machine else
