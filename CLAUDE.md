@@ -82,6 +82,7 @@ branches, closing issues, or changing what Claude may do in `.claude/settings.js
 | spikes, patterns, ranking | agent `outage-analyst` |
 | the window, keys, `!` commands | agent `window-builder` |
 | before a release, until no bugs are found | `/review-branch`, which starts the agent `reviewer` |
+| documents that still fit, before a release | agent `doc-keeper`, which `/release` starts |
 | proof that it works, on Linux and Windows | `/test`, or the agent `tester` |
 | looking at the real window | `/try-window` |
 | a log format that is not read well | `/add-log-format` |
