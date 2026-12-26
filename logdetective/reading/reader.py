@@ -49,8 +49,8 @@ _LEVEL_KV = re.compile(r"\b(?:level|lvl|severity|loglevel)[\"']?\s*[=:]\s*[\"']?
 _LEVEL_WORD = re.compile(r"(?:^|(?<=[\s\[(|<:\"=,]))(" + _UPPER + r")(?=$|[\s\])|>:\",])")
 # A level in any case directly after the timestamp: "info: ...", "[error] ...", "[web] warn: ...".
 _ANY_CASE = r"trace|debug|info|notice|warn(?:ing)?|err(?:or)?|crit(?:ical)?|severe|fatal"
-_LEVEL_FIRST = re.compile(r"\s*(?P<label>(?!\[\s*(?:" + _ANY_CASE + r")\s*\])\[[^\]]{1,60}\]\s*)?"
-                          r"[\[(|<-]?\s*(?P<level>" + _ANY_CASE + r")\s*[:\])|>]+", re.I)
+_LEVEL_FIRST = re.compile(r"\s{0,200}(?P<label>(?!\[\s*(?:" + _ANY_CASE + r")\s*\])\[[^\]]{1,60}\]\s{0,40})?"
+                          r"[\[(|<-]?\s{0,40}(?P<level>" + _ANY_CASE + r")\s*[:\])|>]+", re.I)
 _LEVEL_BARE = re.compile(r"\s*(debug|info|warn(?:ing)?|error|fatal)\s", re.I)
 _LEVEL_BRACKET = re.compile(r"\[(?:[\w-]+:)?([a-z]+)\]")
 _LEVEL_STRIP = re.compile(r"[\s\[(|<:-]*\b(?:" + _UPPER + r")\b[\s\])|>:-]*")
@@ -88,11 +88,14 @@ _JOURNAL_NOTE = re.compile(r"-- (?:Logs begin|Journal begins|Boot |Reboot|No ent
 _NANO_ZONES = ("Z", "+", "-")
 _PADDED_LEVEL = re.compile(r"\s{1,40}[\[(]?(?:" + _UPPER + r")\b")  # "  WARN x" is no part of the entry above
 _PADDED_ERROR = re.compile(r"\s{1,40}(?:\[(?:error|fatal|critical)\]|(?:error|fatal|critical): ?"
-                           r"(?!\s{0,40}(?:null|none|nil|undefined|false|0|''|\"\"|\[\]|\{\})?,?\s{0,40}$))", re.I)
+                           r"(?!\s{0,40}(?:null|none|nil|undefined|false|0|''|\"\"|\[\]?|\{\}?)?,?\s{0,40}$))", re.I)
 # How the last words of a program begin. A logger prints a traceback too, but only below its own message.
 _DIED = re.compile(r"panic: |Exception in thread ")
 _UNCAUGHT = re.compile(r"[A-Z]\w{0,80}(?:Error|Exception): ")  # without a package, so not Java
 _TRACEBACK = "Traceback (most recent"
+_TRACE_START = re.compile(r"(?:\s{1,40}\+ Exception Group )?Traceback \(most recent")
+_ANOTHER_CAUSE = ("During handling of the above", "The above exception was")
+_WITH_PACKAGE = re.compile(r"[\w$]{1,80}(?:\.[\w$]{1,80}){1,20}(?:(?<=Exception)|(?<=Error)): ")
 _OWN_TIME = re.compile(r"(?:(?:time|ts|t)=)?[\[(\"'<]?(?:[A-Z], \[)?\d{4}[-/]\d\d[-/]\d\d[T ]\d\d:\d\d"
                        r"|[IWEF]\d{4} \d\d:\d\d:\d\d\.\d")  # the second is glog, as of Kubernetes
 _STAMPED_TRACE = re.compile(r"\s+(?:at \S|File \"|\.\.\. \d+ (?:more|common))|Traceback \(most|Caused by:"
@@ -153,6 +156,8 @@ class Entry:
     extra: list[str] = field(default_factory=list)  # attached stack trace
     extra_dropped: int = 0
     until: float = 0.0  # when the last attached line was written, if that is known
+    last: str = ""  # the last attached line, also if it was dropped
+    traced: bool = False  # whether a stack trace is attached
 
     def full_text(self) -> str:
         text = "\n".join([self.raw, *self.extra])
@@ -418,8 +423,10 @@ class LogReader:
                 stats.attached += 1
             elif result is None or isinstance(result, Attached):
                 stats.attached += 1
+                current.last = cut(line if result is None else result, MAX_EXTRA_LINE)
+                current.traced = current.traced or _STACK.match(current.last) is not None
                 if len(current.extra) < MAX_EXTRA_LINES:
-                    current.extra.append(cut(line if result is None else result, MAX_EXTRA_LINE))
+                    current.extra.append(current.last)
                 else:
                     current.extra_dropped += 1
             else:
@@ -694,6 +701,8 @@ def _parse(line: str, times: TimeParser, service: str, current: Entry | None):
             stamp = times.find(body) if _has_docker_time(body) else None
             if stamp:  # docker compose logs -t, kubectl logs --prefix --timestamps
                 same = current and current.raw.startswith(source[0])
+                if current and not body[stamp[2]:].strip():  # an empty line of one service ends nothing in another
+                    return JOINED
                 return _from_docker(body[stamp[2] + 1:], line, stamp[0], times, source[1] or source[2],
                                     current if same else None)
             if body.startswith("{") or times.find(body):
@@ -715,7 +724,7 @@ def _parse(line: str, times: TimeParser, service: str, current: Entry | None):
             return JOINED
         if _TRACE_LINE.match(line) or (current and current.extra and _ends_trace(line, current)):
             if current and _is_crash(line, current):
-                return _from_text("", " " + line, line, current.ts, current.service)
+                return _crash(line, line, current.ts, current.service)
             return None if current else "stack trace without an entry"
         return "no timestamp"
     ts, start, end, glog, is_syslog = found
@@ -762,7 +771,8 @@ def _from_program_in_syslog(prefix: str, rest: str, line: str, ts: float, times:
         return None
     body, service = rest[header.end():], header[2].rsplit("/", 1)[-1]
     if current and current.service == service and 0 <= ts - current.ts <= 1:
-        in_trace = _in_python(current) and (body[:1].isspace() or _ends_python(body, current))
+        in_trace = _in_python(current) and (
+            _ends_python(body, current) or body[:1].isspace() and not _PADDED_LEVEL.match(body))
         if in_trace or (_STAMPED_TRACE.match(body) and not _is_crash(body, current)
                         and not _EXCEPTION.match(body)):  # that may be a message of its own
             return Attached(body)
@@ -771,8 +781,9 @@ def _from_program_in_syslog(prefix: str, rest: str, line: str, ts: float, times:
     entry = _from_container(body, line, ts, times, service, None)
     if isinstance(entry, Entry):
         entry.ts, entry.raw = ts, cut(line, MAX_TEXT)  # one clock for all programs in the file
-        priority = _PRI.match(prefix) if entry.level == "UNKNOWN" else None
-        entry.level = _priority_level(int(priority[1])) if priority else entry.level
+        if entry.level == "UNKNOWN":  # the header may know it
+            priority = _PRI.match(prefix)
+            entry.level = _priority_level(int(priority[1])) if priority else _LEVEL_NAMES.get(header[1], "UNKNOWN")
     return entry
 
 
@@ -796,26 +807,43 @@ def _ends_trace(line: str, current: Entry) -> bool:
 
 
 def _in_python(current: Entry) -> bool:
-    return current.message.startswith(_TRACEBACK) or any(e.startswith(_TRACEBACK) for e in current.extra[:3])
+    return _TRACEBACK in current.message[:60] or bool(current.extra) and any(
+        e.startswith(_TRACEBACK) for e in current.extra[:3])
 
 
 def _ends_python(line: str, current: Entry) -> bool:
-    after_frame = current.extra and current.extra[-1][:1].isspace()
-    return bool(after_frame and _PYTHON_END.match(line))
+    return bool(current.last[:1].isspace() and _PYTHON_END.match(line)) and _LEVEL_NAMES.get(
+        line.partition(":")[0], "UNKNOWN") == "UNKNOWN"
+
+
+def _begins_crash(line: str) -> bool:
+    return (_DIED.match(line) or _UNCAUGHT.match(line) or _WITH_PACKAGE.match(line)
+            or _TRACE_START.match(line)) is not None
 
 
 def _is_crash(line: str, current: Entry) -> bool:
     """Whether a line that looks like a stack trace is a new error, and not part of the entry above. A crash right
-    after "INFO request done" has nothing to do with it, and must not vanish in there."""
-    if current.level in ERROR_LEVELS or not (
-            _DIED.match(line) or _UNCAUGHT.match(line) or line.startswith(_TRACEBACK)):
+    after "INFO request done" has nothing to do with it, and must not vanish in there. Nor in the crash before it."""
+    if not _begins_crash(line) or _in_python(current) and _ends_python(line, current):
         return False
-    if any(map(_STACK.match, current.extra)):
-        return False  # its next line, or the next cause
-    if current.level == "UNKNOWN" and _BAD_WORDS.search(current.message):
+    traceback, java = _TRACE_START.match(line), _WITH_PACKAGE.match(line)
+    if current.traced:
+        return not (traceback and current.last.startswith(_ANOTHER_CAUSE) or java and not current.last[:1].isspace())
+    if java:
+        return False  # loggers print these below their own message
+    if _begins_crash(current.message):
+        return True
+    if current.level in ERROR_LEVELS or current.level == "UNKNOWN" and _BAD_WORDS.search(current.message):
         return False  # "could not save: failed", with the reason below
     # Below a warning it was logged on purpose, and a message without a level becomes an error through it.
-    return current.level in ("DEBUG", "INFO") or not line.startswith(_TRACEBACK)
+    return current.level in ("DEBUG", "INFO") or not traceback
+
+
+def _crash(text: str, line: str, ts: float, service: str) -> Entry:
+    """The first line of a crash. It names no level, and a word such as DEBUG in it is none."""
+    entry = _from_text("", " " + text, line, ts, service)
+    entry.level = "ERROR"
+    return entry
 
 
 def _from_text(prefix: str, rest: str, line: str, ts: float, service: str,
@@ -842,6 +870,7 @@ def _from_text(prefix: str, rest: str, line: str, ts: float, service: str,
     syslog = _SYSLOG.match(rest)
     # Without a [pid], "word word: " is only a syslog header if the line is syslog-style.
     if syslog and (syslog[3] or is_syslog):
+        level = level or _LEVEL_NAMES.get(syslog[1])  # "ERROR shop[7]: ..." has a level instead of a host
         if syslog[2].rstrip(":").upper() not in _LEVEL_NAMES:
             service = syslog[2].rsplit("/", 1)[-1]
             rest = rest[syslog.end():]
@@ -959,7 +988,8 @@ def _from_container(body: str, line: str, ts: float | None, times, service, curr
     clock = times if ts is None else times.inside
     assumed = clock.assumed
     inner = clock.find(body)
-    if inner and ts is not None and body[inner[1]:inner[2]].isdigit() and abs(inner[0] - ts) > 2 * 86400:
+    if inner and ts is not None and abs(inner[0] - ts) > 2 * 86400 and (
+            body[inner[1]:inner[2]].replace(".", "").isdigit()):
         inner = None  # "1234567890 bytes sent"
     if inner:
         if current and inner[1] == 0 and _STAMPED_TRACE.match(body[inner[2] + 1:]):
@@ -968,7 +998,7 @@ def _from_container(body: str, line: str, ts: float | None, times, service, curr
         return _from_text(body[:inner[1]], body[inner[2]:], body, when, service, *inner[3:])
     if ts is None:
         return "no timestamp"
-    return _from_text("", " " + body, line, ts, service)
+    return _crash(body, line, ts, service) if _begins_crash(body) else _from_text("", " " + body, line, ts, service)
 
 
 def _pick(data: dict, keys: tuple):

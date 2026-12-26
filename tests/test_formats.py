@@ -172,7 +172,8 @@ class TwoTimestamps(Case):
                 ("1:C 20 Dec 2026 09:15:30.472 # WARNING Memory overcommit must be enabled! Saving may fail", "WARN",
                  "Memory overcommit must be enabled! Saving may fail"),
                 ("1:M 20 Dec 2026 09:15:30.399 * Server initialized", "INFO", "Server initialized"),
-                ("2026/12/20 09:15:30 [notice] 1#1: worker process 33 exited", "INFO", "1#1: worker process 33 exited")):
+                ("2026/12/20 09:15:30 [notice] 1#1: worker process 33 exited", "INFO",
+                 "1#1: worker process 33 exited")):
             entry, = self.docker(text)
             self.assertEqual((entry.level, entry.message), (level, message))
             self.assertEqual(entry.raw, f"2026-12-20T09:15:30.000000123Z {text}")  # as it stands in the file
@@ -181,8 +182,8 @@ class TwoTimestamps(Case):
         self.assertNotIn("Dec", entry.message)
 
     def test_a_printed_configuration_belongs_to_its_message(self):
-        found = self.docker("[2026-12-20 09:15:30,000] INFO KafkaConfig values: ", "\tlog.dirs = /x", "\tssl = null", "",
-                            "  WARN padded", "INFO plain", (5, "\tmuch later"))
+        found = self.docker("[2026-12-20 09:15:30,000] INFO KafkaConfig values: ", "\tlog.dirs = /x", "\tssl = null",
+                            "", "  WARN padded", "INFO plain", (5, "\tmuch later"))
         self.assertEqual([(e.level, e.message, len(e.extra)) for e in found], [
             ("INFO", "KafkaConfig values", 2), ("WARN", "padded", 0), ("INFO", "plain", 0),
             ("UNKNOWN", "much later", 0)])
@@ -254,8 +255,15 @@ class TwoTimestamps(Case):
 
     def test_a_number_behind_the_time_is_no_second_time(self):
         for before in ("2026-12-20T09:15:30.000000000Z ", "2026-12-20T09:15:30.000000000Z stdout F "):
-            entry, = self.read(before + "1234567890 bytes failed\n")
-            self.assertEqual((entry.ts, entry.message), (WHEN, "1234567890 bytes failed"))
+            for text in ("1234567890 bytes failed", "1234567890.5 bytes failed"):
+                entry, = self.read(f"{before}{text}\n")
+                self.assertEqual((entry.ts, entry.message), (WHEN, text))
+
+    def test_a_level_before_the_program(self):
+        for stamp in ("2026-12-20 09:15:30", "2026-12-20T09:15:30.000000+00:00"):
+            for text in ("No disk", "2026-12-20 09:15:30 No disk"):
+                entry, = self.read(f"{stamp} ERROR shop[7]: {text}\n")
+                self.assertEqual((entry.level, entry.service), ("ERROR", "shop"))
 
     def test_programs_with_their_own_time_in_syslog(self):
         for text, level, message in (
@@ -277,7 +285,12 @@ class Hostile(Case):
                 "event": "<Event>" + "<Provider Name='a" * (n // 17),
                 "event levels": "<Event><Provider Name='a'>" + "<Level>2" * (n // 8),
                 "brackets": stamp + "[a] " * (n // 4), "spaces": stamp + "x" + " " * n + "y",
-                "padded error": f"2026-12-20T09:15:30.000000000Z INFO a\n2026-12-20T09:15:30.000000001Z  error: {' ' * n}x",
+                "padded error": "2026-12-20T09:15:30.000000000Z INFO a\n2026-12-20T09:15:30.000000001Z  error: "
+                                + " " * n + "x",
+                "spaces kept": stamp[:24] + " " * 15_000 + "y",
+                "spaces after a label": stamp[:24] + "[a]" + " " * 15_000 + "y",
+                "crashes": "2026-12-20 09:15:30 x failed\n" + ("\t" + "a" * 500 + "\n") * 100
+                           + "KeyError: x\n" * 100_000,
                 "parentheses": stamp + "x (a.b" * (n // 6), "nested json": "[\n" + '{"a":' * (n // 5),
                 "quotes": 'time,message\n' + '"' * n}.items():
             with self.subTest(name):
@@ -292,15 +305,16 @@ class Crashes(Case):
     CRASHES = {
         "go": ("panic: index out of range", "", "goroutine 1 [running]:", "main.main()", "\t/app/main.go:7 +0x1d"),
         "node": ("TypeError: x is not a function", "    at f (/a.js:1:2)", "    at g (/a.js:3:4)"),
-        "python": ("Traceback (most recent call last):", '  File "a.py", line 1, in f', "    foo()", "ValueError: disk"),
+        "python": ("Traceback (most recent call last):",
+                   '  File "a.py", line 1, in f', "    foo()", "ValueError: disk"),
         "java": ('Exception in thread "main" java.lang.OutOfMemoryError: heap', "\tat a.B.c(B.java:1)")}
     WRAPPERS = {
         "plain": lambda i, text: text if i else f"2026-12-20 09:15:30 {text}",
-        "docker": lambda i, text: f"2026-12-20T09:15:30.00{i}000000Z {text}",
-        "kubernetes": lambda i, text: f"2026-12-20T09:15:30.00{i}000000Z stderr F {text}",
-        "docker json": lambda i, text: json.dumps({"log": text + "\n", "time": f"2026-12-20T09:15:30.00{i}000000Z"}),
-        "compose": lambda i, text: f"web-1  | 2026-12-20T09:15:30.00{i}000000Z {text}",
-        "pod": lambda i, text: f"[pod/web-7/web] 2026-12-20T09:15:30.00{i}000000Z {text}"}
+        "docker": lambda i, text: f"2026-12-20T09:15:30.{i:03d}000000Z {text}",
+        "kubernetes": lambda i, text: f"2026-12-20T09:15:30.{i:03d}000000Z stderr F {text}",
+        "docker json": lambda i, text: json.dumps({"log": text + "\n", "time": f"2026-12-20T09:15:30.{i:03d}000000Z"}),
+        "compose": lambda i, text: f"web-1  | 2026-12-20T09:15:30.{i:03d}000000Z {text}",
+        "pod": lambda i, text: f"[pod/web-7/web] 2026-12-20T09:15:30.{i:03d}000000Z {text}"}
 
     def wrapped(self, wrapper, *texts):
         found = self.read("".join(self.WRAPPERS[wrapper](i, text) + "\n" for i, text in enumerate(texts)))
@@ -339,10 +353,68 @@ class Crashes(Case):
             with self.subTest(text):
                 self.assertEqual(self.wrapped("docker", "INFO start", text),
                                  [("INFO", "start", 0), ("ERROR", "disk full", 0)])
-        for text in ("  error: null,", "  error: 0", "\terror.log = /x", "    Error: inner"):
+        for text in ("  error: null,", "  error: 0", "  error: {", "  error: [", "\terror.log = /x",
+                     "    Error: inner"):
             with self.subTest(text):
                 first = "ERROR start" if "inner" in text else "INFO start"
                 self.assertEqual(self.wrapped("docker", first, text), [(first[:-6], "start", 1)])
+
+    def test_many_crashes_in_quick_succession(self):
+        """Each is an error. Merged into a few entries, a spike would be gone."""
+        java = "java.io.IOException: x", "\tat a.B.c(B.java:1)", "Caused by: java.io.IOException: y", "\tat d"
+        for name, crash in {**self.CRASHES, "java, logged": java}.items():
+            rows = [text for _ in range(30) for text in crash]
+            lines = [f"2026-12-20T09:15:{30 + i // 100}.{i % 100:02d}0000000Z {text}\n" for i, text in enumerate(rows)]
+            with self.subTest(name):
+                self.assertEqual([e.level for e in self.read("".join(lines))], ["ERROR"] * 30)
+
+    def test_causes_stay_in_their_traceback(self):
+        python = self.CRASHES["python"]
+        for between in ("During handling of the above exception, another exception occurred:",
+                        "The above exception was the direct cause of the following exception:"):
+            for wrapper in self.WRAPPERS:
+                with self.subTest(wrapper=wrapper):
+                    (_, _, attached), = self.wrapped(wrapper, "ERROR no", *python, "", between, "", *python)
+                    self.assertEqual(attached, 9)
+
+    def test_python_groups(self):
+        group = ("  + Exception Group Traceback (most recent call last):", '  |   File "a.py", line 1, in f',
+                 "  | ExceptionGroup: two (2 sub-exceptions)", "  +-+---------------- 1 ----------------",
+                 "    | ValueError: disk", "    +------------------------------------")
+        for wrapper in self.WRAPPERS:
+            with self.subTest(wrapper):
+                self.assertEqual([(level, n) for level, _, n in self.wrapped(wrapper, "INFO start", *group)],
+                                 [("INFO", 0), ("ERROR", 5)])
+
+    def test_a_crash_in_the_journal(self):
+        def line(text, later):
+            return json.dumps({"__REALTIME_TIMESTAMP": str(int((WHEN + later) * 1e6)), "PRIORITY": "6",
+                               "SYSLOG_IDENTIFIER": "shop", "MESSAGE": text}) + "\n"
+        for pause in (0.001, 5):  # right after a message, or on its own
+            for name, crash in self.CRASHES.items():
+                with self.subTest(name, pause=pause):
+                    rows = [line("INFO start", 0)] + [line(x, pause + i / 1000) for i, x in enumerate(crash) if x]
+                    self.assertEqual([(e.level, len(e.extra)) for e in self.read("".join(rows))],
+                                     [("INFO", 0), ("ERROR", len([x for x in crash if x]) - 1)])
+
+    def test_the_error_after_a_traceback(self):
+        trace = self.CRASHES["python"]
+        for rows in ((*trace, "  detail", "ERROR: disk full"), (*trace[:2], "ERROR: disk full"),
+                     (*trace, "  ERROR disk full")):
+            for header in ("Dec 20 09:15:30 host shop[7]: ", "2026-12-20T09:15:30.123456789Z "):
+                with self.subTest(header=header, rows=rows[-2:]):
+                    found = self.read("".join(f"{header}{x}\n" for x in rows))
+                    self.assertEqual([(e.level, len(e.extra)) for e in found], [("ERROR", len(rows) - 2), ("ERROR", 0)])
+
+    def test_the_text_of_a_crash_does_not_set_its_level(self):
+        self.assertEqual(self.wrapped("docker", "ValueError: Unknown level: DEBUG")[0][0], "ERROR")
+
+    def test_other_services_in_between(self):
+        rows = ("web", "TypeError: x"), ("web", "    at f (/a.js:1:2)"), ("db", ""), ("web", "    at g (/a.js:3:4)")
+        found = self.read("".join(f"{who}-1  | 2026-12-20T09:15:30.{i:03d}000000Z {text}\n"
+                                  for i, (who, text) in enumerate(rows)))
+        self.assertEqual([(e.service, e.level, len(e.extra)) for e in found], [("web", "ERROR", 2)])
+        self.assertFalse(self.stats.bad)
 
     def test_traces_in_syslog(self):
         for header in ("Dec 20 09:15:30 host shop[7]: ", "2026-12-20T09:15:30.123456+00:00 host shop[7]: "):

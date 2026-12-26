@@ -35,7 +35,10 @@ file when something is decided; change an entry only when the owner changes thei
 - **A crash after a harmless message is an entry of its own** (`_is_crash`): after `INFO`, `DEBUG` or no level, and
   except for Python's traceback also after `WARN`. Attached to it, the crash would have no level and an outage could
   vanish, as in 1.12.0. Java exceptions with their package and tracebacks below `WARN` stay attached, because loggers
-  print them there. In doubt a false error is better than a lost one.
+  print them there. A crash after a crash is a new one, or a burst of them would be too few errors for a spike.
+  In doubt a false error is better than a lost one.
+- **Not solved:** a crash whose first line stands in a file without any time, as Node prints it with the line of its
+  source on top, or in `docker compose logs` without `-t`, is counted as skipped lines.
 - **Times without a zone are UTC**, and the summary says how many lines that concerned.
 
 ## Finding
