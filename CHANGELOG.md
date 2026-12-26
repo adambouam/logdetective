@@ -6,6 +6,10 @@ What users notice, newest first. Work that is not released yet stands under "Nex
 
 - **Security, on Windows:** a program named like `docker.exe` or `ssh.exe` in the folder of the logs was started by
   `/docker`, `/remote` and `/copy` instead of the real one. Now only installed programs are.
+- **`/remote` on Windows needs no preparation any more.** For a new machine there is a button **Connect for the first
+  time**, and for one that wants a password a button **Set up a key**: you type the password once, and from then on
+  you need none. It uses your key, or makes one if you have none, and never replaces one.
+- `/remote me@localhost:2222` on Windows also finds containers. It used to say that the machine did not answer.
 - `/events` loads the Windows event log, for example `/events 2h`, with the same choices as `/journal`. There is also a
   button for it. It reads the logs System and Application, with the messages the Event Viewer shows.
 - Files of the Windows event log (`.evtx`) can be opened on Windows.

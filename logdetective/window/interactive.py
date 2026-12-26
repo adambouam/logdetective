@@ -30,7 +30,7 @@ from logdetective.output import hints
 from logdetective.output.report import OutputError, check_output, clean
 from logdetective.reading import docker, events, journal
 from logdetective.reading.docker import Container
-from logdetective.reading.remote import Machine, known_machines
+from logdetective.reading.remote import LoginNeeded, Machine, RemoteError, known_machines
 from logdetective.reading.timestamps import format_utc, parse_tz
 from logdetective.window import fun, shell
 from logdetective.window.screen import MENU_ROWS, PASTE, STYLE, Menu, Option, Screen, copy_to_clipboard, option
@@ -819,15 +819,18 @@ class Shell:
         self.say("Choose a machine, or write another one, such as /remote me@my-vm or me@my-vm:2222." + back)
         return Menu("Which machine?", items, self.main_buttons() if self.case.loaded else self.home().buttons)
 
-    def go_to(self, target: str, rest: str = "") -> Menu | None:
-        """Connect, and then load what `rest` names there."""
+    def go_to(self, target: str, rest: str = "", has_key: bool = False) -> Menu | None:
+        """Connect, and then load what `rest` names there. `has_key`: ours was just added there."""
         machine = Machine(target)
         machine.stopped = lambda: self.screen.stop or self.screen.closing
         machine.on_lost = self.screen.app.invalidate
         machine.ask = lambda: self.screen.step_aside(
-            f"Connecting to {clean(target, 60)}. The questions come from ssh, and logdetective does not see your "
-            "answers.\nIf it asks for a password again, the last one was wrong. Ctrl+C goes back.\n")
-        self._connect(machine)
+            f"Connecting to {clean(target, 60)}.\nThe questions come from ssh. logdetective does not see your answers.\n"
+            "If it asks for a password again, the last one was wrong. Ctrl+C goes back.\n")
+        try:
+            self._connect(machine)
+        except LoginNeeded as problem:
+            return self._first_login(machine, problem, rest, has_key)
         if self.machine:
             self.machine.close()
         self.machine = machine
@@ -838,12 +841,52 @@ class Shell:
             return self.cmd_journal(rest.removeprefix("journal").strip())
         return self.load_there(rest) if rest else self.home()
 
+    def _first_login(self, machine: Machine, problem: LoginNeeded, rest: str, has_key: bool) -> Menu:
+        """ssh has a question, and one answer would not do for all commands, as on Windows. Offer a way
+        to answer it once and for all."""
+        name = machine.target
+        if problem.can_ask or not (problem.unknown or problem.takes_password):
+            raise problem
+        if has_key:
+            raise RemoteError(f"{name} has your key now, but ssh could not log in with it. If the key has a passphrase, "
+                              "load it with ssh-add first. Otherwise that machine may not allow keys.")
+        if problem.unknown:
+            self.say(f"This computer does not know {name} yet. ssh will show its fingerprint and ask whether it is the "
+                     "right machine.")
+            button = option("Connect for the first time", lambda: self.confirm_machine(machine, rest))
+        else:
+            self.say(f"{name} wants a password, and ssh would ask for it again with every command. A key replaces it: "
+                     "you type the password once more, and one line is added to ~/.ssh/authorized_keys there. If you "
+                     "have no key yet, one is made on this computer.")
+            button = option("Set up a key", lambda: self.set_up_key(machine, rest))
+        return Menu("", [], [button, *(self.main_buttons() if self.case.loaded else self.home().buttons)])
+
+    def confirm_machine(self, machine: Machine, rest: str) -> Menu | None:
+        with self._connecting(machine):
+            machine.confirm()
+        return self.go_to(machine.target, rest)
+
+    def set_up_key(self, machine: Machine, rest: str) -> Menu | None:
+        with self._connecting(machine):
+            file, made = machine.own_key()
+            if made:
+                self.say(f"Made a key without a passphrase. Never give away this file: {file.with_suffix('')}")
+            machine.add_key(file)
+        self.say(f"Added your key to {machine.target}. From now on you need no password. To undo that, remove its line "
+                 "from ~/.ssh/authorized_keys there.")
+        return self.go_to(machine.target, rest, has_key=True)
+
     def _connect(self, machine: Machine) -> None:
+        with self._connecting(machine):
+            machine.connect()
+
+    @contextmanager
+    def _connecting(self, machine: Machine):
         if machine not in self._machines:
             self._machines.append(machine)
         with self._scanning(fun.CONNECTING):
             self._show_progress(f"{clean(machine.target, 60)} (Ctrl+C stops)", fun.CONNECTING)
-            machine.connect()
+            yield
 
     def reconnect(self) -> None:
         """Before anything is done there: a lost connection gets a second chance."""

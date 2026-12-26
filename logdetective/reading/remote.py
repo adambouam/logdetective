@@ -1,4 +1,5 @@
-"""Work on another machine through the user's own ssh program. Nothing is installed or written there.
+"""Work on another machine through the user's own ssh program. Nothing is installed or written there,
+except for one line with the user's key, when they click "Set up a key".
 
 Every script goes to a plain `sh` on the machine through its input, so no login shell and no Windows
 command line can change its quoting. The input then stays open: when it closes, for whatever reason,
@@ -24,11 +25,13 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
-from logdetective.reading.pipe import program
+from logdetective.reading.pipe import hidden, program
 
 WINDOWS = os.name == "nt"
-OPTIONS = ("ConnectTimeout=10", "ServerAliveInterval=5", "ServerAliveCountMax=3", "LogLevel=ERROR",
-           "ControlPersist=no", "RequestTTY=no", "RemoteCommand=none", "ClearAllForwardings=yes")
+# With ConnectTimeout, the ssh of Windows takes a refused connection for a good one. So it never tried the second
+# address of localhost, where a container is reached. Without it, Windows gives up after 21 seconds.
+OPTIONS = (*(() if WINDOWS else ("ConnectTimeout=10",)), "ServerAliveInterval=5", "ServerAliveCountMax=3",
+           "LogLevel=ERROR", "ControlPersist=no", "RequestTTY=no", "RemoteCommand=none", "ClearAllForwardings=yes")
 BATCH_FILES, BATCH_BYTES = 500, 40_000  # for one tar: all names have to fit into a pipe of 64 KB
 MAX_GREETING = 1 << 20  # bytes that a login may print before our script starts
 MAX_MESSAGES = 200_000
@@ -70,6 +73,19 @@ printf '%s\n' "$HOME" "$(id -u)" "$(date +%s)" "$(command -v journalctl)"
 exec cat
 }
 """
+# Adds a line to the keys that may log in, unless it is there. The last line may lack its end.
+_ADD_KEY = r"""
+umask 077
+cd && mkdir -p .ssh || exit 1
+file=.ssh/authorized_keys
+if ! grep -qF KEY "$file" 2>/dev/null; then
+    if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then echo >> "$file" || exit 1; fi
+    printf '%s\n' LINE >> "$file" || exit 1
+fi
+if command -v restorecon; then restorecon -F .ssh "$file"; fi >/dev/null 2>&1
+exit 0
+"""
+_PUBLIC_KEY = re.compile(r"((?:ssh|ecdsa)-[\w@.-]{1,60} [A-Za-z0-9+/=]{40,20000})(?: [ -~]*)?", re.A)
 # Tells for each path what it is: m = missing, f = a file, l and r = a link to a file and its real path.
 # Folders are written without links and "..", so that each file has one name only.
 _FIND = r"""
@@ -108,6 +124,8 @@ class LoginNeeded(RemoteError):
     """It can be reached, but ssh has a question: is this the right machine, or what is the password?"""
 
     can_ask = False  # does one answer do for everything that follows?
+    unknown = False  # nobody has confirmed yet that this is the right machine
+    takes_password = False
 
 
 class Machine:
@@ -194,17 +212,81 @@ class Machine:
             shutil.rmtree(self._sockets, ignore_errors=True)
             self._sockets = ""
 
+    # ------------------------------------------------------------ the first login, where the user is asked
+
+    def confirm(self) -> None:
+        """Let ssh ask whether this is the right machine, and nothing else: this logs in without anything."""
+        try:
+            with self.ask(), Running(self, "", ("PreferredAuthentications=none",), asking=True):
+                pass
+        except LoginNeeded as problem:
+            if problem.unknown:  # the user said no
+                raise
+
+    def own_key(self) -> tuple[Path, bool]:
+        """The file with the public key that ssh uses for this machine, and whether it was made just now."""
+        files = self._key_files()
+        usable = [f for f in files if f.is_file() and _public(f).is_file()
+                  and not f.name.endswith("_sk")]  # those want to be touched for every login
+        if usable:
+            return _public(min(usable, key=lambda f: "ed25519" not in f.name)), False
+        new = ssh_folder() / "id_ed25519"
+        if new not in files or new.exists() or _public(new).exists():  # never replace a key
+            raise RemoteError(f"There is no complete key that ssh would use for {self.target}. Name the file of your "
+                              "key in ~/.ssh/config with IdentityFile, with its .pub file next to it.")
+        try:
+            new.parent.mkdir(mode=0o700, exist_ok=True)
+            done = subprocess.run([program("ssh-keygen"), "-q", "-t", "ed25519", "-N", "", "-f", str(new)],
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=60, **hidden())
+        except (OSError, subprocess.SubprocessError) as problem:
+            raise RemoteError(f"No key could be made: {problem}") from None
+        if done.returncode:
+            raise RemoteError(f"No key could be made: {done.stderr.decode('utf-8', 'replace').strip()[-300:]}")
+        return _public(new), True
+
+    def _key_files(self) -> list[Path]:
+        """What ssh itself says it would try, after reading its configuration. This connects to nothing."""
+        command = [*self._ssh(), "-G", self._address]
+        try:
+            said = subprocess.run([program(command[0]), *command[1:]], stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=20, **hidden()).stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.SubprocessError) as problem:
+            raise RemoteError(f"ssh does not say which key it uses: {problem}") from None
+        names = re.findall(r"^identityfile (.+?)\r?$", said, re.M)
+        return [ssh_folder().parent / n[2:] if n.startswith("~/") else Path(n) for n in names]
+
+    def add_key(self, file: Path) -> None:
+        """Let this public key log in there from now on. ssh asks for the password."""
+        with open(file, encoding="utf-8", errors="replace") as lines:
+            key = _PUBLIC_KEY.fullmatch(lines.readline(32768).strip())
+        if not key:
+            raise RemoteError(f"{file} is no public key that ssh can use.")
+        parts = {"KEY": shlex.quote(key[1]), "LINE": shlex.quote(key[0])}
+        body = re.sub(r"\b(?:KEY|LINE)\b", lambda m: parts[m[0]], _ADD_KEY)
+        with self.ask(), Running(self, self._wrapped(body, self._report_end()), asking=True) as running:
+            running.stdout.read()
+            code, said = running.wait(), running.messages()
+        if code != 0:
+            last = said.splitlines()[-1] if said else "nothing"
+            raise RemoteError(f"The key was not added. {self.target} says: {last}")
+
+    # ------------------------------------------------------------ starting ssh
+
+    @staticmethod
+    def _ssh() -> list[str]:
+        return [w.replace('"', "") if WINDOWS else w
+                for w in shlex.split(os.environ.get("LOGDETECTIVE_SSH") or "ssh", posix=not WINDOWS)]
+
     def popen(self, options=(), asking: bool = False, **streams) -> subprocess.Popen:
-        ssh = [w.replace('"', "") if WINDOWS else w
-               for w in shlex.split(os.environ.get("LOGDETECTIVE_SSH") or "ssh", posix=not WINDOWS)]
+        ssh = self._ssh()
         options = [f"BatchMode={'no' if asking else 'yes'}", *OPTIONS, *options]
         if self._sockets:
             options.append(f"ControlPath={self._sockets.replace('%', '%%')}/s")
         command = [*ssh, *(word for o in options for word in ("-o", o)), self._address, "sh"]
         # In a session of its own, ssh finds no terminal to ask questions on. When it may ask, it opens the
         # terminal itself. Its input is our pipe, so a password never passes through logdetective.
-        flags = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if WINDOWS
-                 else {"start_new_session": not asking})
+        flags = {"start_new_session": not asking} if not WINDOWS else {} if asking else {
+            "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
         try:
             command[0] = program(command[0])
             return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **flags, **streams)
@@ -219,7 +301,10 @@ class Machine:
             self.connect()
         # Through a variable: the nice of newer systems refuses arguments with bytes that are no UTF-8.
         body = f"export LC_ALL=C SCRIPT={shlex.quote(body)}\nexec nice sh -c 'eval \"$SCRIPT\"'"
-        return Running(self, self._wrapped(body, f"printf '\\n%s %s\\n' {self.mark} $code >&2"))
+        return Running(self, self._wrapped(body, self._report_end()))
+
+    def _report_end(self) -> str:
+        return f"printf '\\n%s %s\\n' {self.mark} $code >&2"
 
     def command(self, command: str, width: int) -> subprocess.Popen:
         """Start a command of the user there. Its output follows after the mark."""
@@ -324,13 +409,19 @@ class Running:
             seen += len(line)
         self.process.kill()
         self.process.wait()
-        # Ctrl+C at a question reaches ssh itself, often before we notice it.
-        if self._stopped.is_set() or self._asking and self.process.returncode == -signal.SIGINT:
-            raise RemoteError("Stopped.")
         said = self._said()
-        kind = LoginNeeded if re.search(r"ost key verification failed|Permission denied \(", said) and (
-            _CHANGED not in said) else RemoteError
-        raise kind(_explained(self.machine.target, said, self._asking))
+        # Ctrl+C at a question reaches ssh itself, often before we notice it. On Windows it then ends without a word.
+        silent = not said.replace("Permission denied, please try again.", "").strip()
+        if self._stopped.is_set() or self._asking and (self.process.returncode == -signal.SIGINT or silent):
+            raise RemoteError("Stopped.")
+        text = _explained(self.machine.target, said, self._asking)
+        unknown, refused = "ost key verification failed" in said, re.search(r"Permission denied \(([^)]*)\)", said)
+        if _CHANGED in said or not (unknown or refused):
+            raise RemoteError(text)
+        problem = LoginNeeded(text)
+        problem.unknown = unknown
+        problem.takes_password = bool(refused and re.search("password|keyboard", refused[1]))
+        raise problem
 
     def wait(self) -> int | None:
         """The exit code of the script, or None when the connection was lost before its end."""
@@ -628,7 +719,12 @@ def _explained(target: str, said: str, asked: bool = False) -> str:
         return (f"This computer knows no machine named {unknown[1]}. Check the name or use the IP address. A Docker "
                 "container is reached through this computer and the port it was given: /remote root@localhost:2222")
     lines = [line for line in said.splitlines() if line.strip()]
-    return f"Cannot connect to {target}: {lines[-1].strip()}" if lines else f"{target} did not answer."
+    return f"Cannot connect to {target}: {lines[-1].strip()}" if lines else (
+        f"{target} did not answer. Check the name and the port, and whether an SSH server runs there.")
+
+
+def _public(key: Path) -> Path:
+    return key.with_name(f"{key.name}.pub")
 
 
 def _by_hand(target: str) -> str:

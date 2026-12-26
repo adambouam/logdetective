@@ -67,8 +67,13 @@ The model is Claude Code: full window, input box always at the bottom, buttons t
 - **`ssh` asks its own questions.** It used to be keys only, but setting one up took up to three failed attempts, and
   the owner found that too long. Now the window steps aside, and logdetective never sees a password. It first tries
   without questions, so the window does not flicker for those who have a key.
-- **On Windows it stays keys only,** since `ssh` there cannot share a connection and would ask for every command.
-  Planned next: a button that sets up a key, only when clicked, because it writes a line on the server.
+- **On Windows it stays keys only,** since `ssh` there cannot share a connection and would ask for every command. The
+  button "Set up a key" makes that easy. It is the only thing that writes on a server, so it only runs when clicked, and
+  the text above it says what it does. "Connect for the first time" comes before it, so that nobody types a password
+  before the machine is confirmed.
+- **A new key has no passphrase,** because the `ssh-agent` of Windows is off and an administrator has to turn it on. An
+  existing key is used as it is and never replaced.
+- **No `ConnectTimeout` on Windows:** with it, its `ssh` never tried the second address of `localhost`.
 - **`/remote` alone lists machines** from `~/.ssh/config` and from this session. Left out are patterns such as `*`, and
   entries with `User git`, where nobody can log in. Machines are not remembered after leaving logdetective.
 - **After a lost connection nothing runs on this computer instead.** The next command connects again.
@@ -132,10 +137,12 @@ The model is Claude Code: full window, input box always at the bottom, buttons t
 - Masking misses a key with more than 20 spaces before its value, outside the text for an AI: issue #1.
 - Known problems that are not fixed are GitHub issues with the label `bug`. Add one when you find such a problem,
   and name it here if agents should know it before they start.
+- Not built yet: installing on a server from Windows without WSL.
 - Never tried for real: `!sudo ...`. `/remote` was tried with a real SSH server on the same computer, from Linux and
   Windows, and from Linux with Alpine and its busybox in a sandbox and as root in a Docker container with Ubuntu.
-  The login with a password was tried from Linux with such a container, and the command that adds a key from cmd and
-  PowerShell on Windows. Not yet tried: a VM elsewhere, a slow line, a key with a passphrase, or a second factor.
+  The login with a password was tried from Linux with such a container, and the two buttons for the first login and
+  the key from the real window on Windows. Not yet tried: a VM elsewhere, a slow line, a key with a passphrase, or a
+  second factor.
 
 ## Ideas, not decided
 

@@ -151,8 +151,9 @@ Type `/remote` in the window. Nothing is installed or written there:
   terminal, and the window comes back. logdetective never sees the password. One login lasts until you leave.
   Reading its logs again after that, or after a lost connection, asks once more. A key or an SSH agent needs no
   questions. Key files belong into `~/.ssh/config`.
-- **On Windows** you still need a key, because `ssh` there would ask again for every command. If one is missing, the
-  window shows the commands to set it up. Connect once with `ssh me@vm1` in a normal terminal first.
+- **On Windows** `ssh` would ask for the password again with every command, so you need a key. The button **Set up a
+  key** does it: you type the password once, and it adds a line to `~/.ssh/authorized_keys` on that machine. If you
+  have no key yet, it makes `~/.ssh/id_ed25519` without a passphrase. It never replaces a key.
 - **It needs** `ssh` on your side (Windows 10 and 11 have it) and Linux with `tar` on the other.
 - **Names are better than numbers:** IP addresses are masked, so files of `me@10.0.0.5` show as `<IP>:/var/log/...`.
 - **The list** has the machines that have a name in `~/.ssh/config`, and those you were on since you opened the window.

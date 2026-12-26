@@ -1,8 +1,10 @@
 """Working on another machine with /remote. A script stands in for ssh and runs everything here,
 with another home folder, so these tests need no network and no SSH server."""
 
+import contextlib
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -25,14 +27,23 @@ from logdetective.window.screen import Screen
 
 LOG = "2026-03-10 09:00:00 INFO start\n2026-03-10 09:00:01 ERROR disk full\n"
 FAKE_SSH = r'''#!/bin/sh
+[ "$1" != -G ] || { printf 'user me\nidentityfile ~/.ssh/id_rsa\nidentityfile ~/.ssh/id_ed25519\n'; exit; }
 while [ "$1" = -o ]; do
-    case $2 in ControlMaster=yes) link=yes ;; BatchMode=no) asks=yes ;; esac
+    case $2 in ControlMaster=yes) link=yes ;; BatchMode=no) asks=yes ;;
+        PreferredAuthentications=none) nothing=yes ;; esac
     shift 2
 done
 home="FOLDER/${1##*@}"; shift
 [ -d "$home" ] || { echo "ssh: Could not resolve hostname ${home##*/}: Name or service not known" >&2; exit 255; }
 [ ! -f "$home/refuse" ] || { cat "$home/refuse" >&2; exit 255; }
-if [ -f "$home/password" ]; then  # only a login that may ask gets in, and what shares its connection
+if [ -f "$home/unknown" ]; then  # what this file says is the answer of the user
+    [ -n "$asks" ] && grep -q yes "$home/unknown" ||
+        { echo "Host key verification failed." >&2; exit 255; }
+    rm "$home/unknown"
+fi
+[ -z "$nothing" ] || { echo "me@vm: Permission denied (publickey,password)." >&2; exit 255; }
+grep -q "^ssh-ed25519 " "$home/.ssh/authorized_keys" 2>/dev/null && key=yes
+if [ -f "$home/password" ] && [ -z "$key" ]; then  # only a login that may ask gets in, and what shares its connection
     if [ -n "$asks" ]; then echo asked >> "$home/asked"; cat "$home/password" >&2; [ ! -s "$home/password" ] || exit 255
     elif [ -n "$link" ] || ! kill -0 "$(cat "$home/link")" 2>/dev/null; then
         echo "me@vm: Permission denied (publickey,password)." >&2; exit 255
@@ -160,6 +171,28 @@ class Targets(unittest.TestCase):
         with mock.patch.dict(os.environ, {"LOGDETECTIVE_SSH": "no-such-ssh"}):
             with self.assertRaisesRegex(RemoteError, "no-such-ssh is missing on this computer"):
                 Machine("vm1").connect()
+
+    def test_which_key_is_used(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(remote, "ssh_folder", lambda: Path(home, ".ssh")):
+            machine, folder = Machine("vm1"), Path(home, ".ssh")
+            folder.mkdir()
+            tried = [folder / name for name in ("id_rsa", "id_ed25519_sk", "id_ed25519")]
+            with mock.patch.object(machine, "_key_files", lambda: tried):
+                for name in ("id_ed25519_sk", "id_rsa", "id_other", "id_ed25519"):  # the last one is the best
+                    (folder / name).touch()
+                    (folder / f"{name}.pub").touch()
+                    if name in ("id_rsa", "id_ed25519"):
+                        self.assertEqual(machine.own_key(), (folder / f"{name}.pub", False))
+                for path in folder.glob("id_*"):
+                    path.unlink()
+                (folder / "id_ed25519").write_text("half of a key")
+                with self.assertRaisesRegex(RemoteError, "IdentityFile"):
+                    machine.own_key()
+                self.assertEqual((folder / "id_ed25519").read_text(), "half of a key")  # never replaced
+
+    def test_windows_waits_without_a_limit_of_ours(self):
+        """With one, its ssh never tried the second address of localhost."""
+        self.assertEqual(any(o.startswith("ConnectTimeout") for o in remote.OPTIONS), os.name != "nt")
 
     def test_no_ssh_moves_into_the_background(self):
         self.assertIn("ControlPersist=no", remote.OPTIONS)  # whatever the user's own settings say
@@ -706,6 +739,73 @@ class InTheWindow(Remote, SessionTest):
             self.assertEqual(aside.call_count, 1)  # not for the second one: its key works
         self.assertIn("me@vm1 did not accept", self.results)
         self.assertIn("Now on me@vm2", self.results)
+
+    def one_login_for_each_command(self):
+        """As on Windows, where ssh cannot share a connection: here because the name of its folder is too long."""
+        def folder(prefix=""):
+            path = self.dir / f"{prefix}{'x' * 90}{time.monotonic_ns()}"
+            path.mkdir()
+            return str(path)
+        patched = mock.patch.object(remote.tempfile, "mkdtemp", folder)
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
+    def test_the_first_login_and_a_key_with_two_clicks(self):
+        self.one_login_for_each_command()
+        home = self.machine("vm1")
+        (home / "password").touch()
+        (home / "unknown").write_text("yes")
+        self.write("machines/vm1/.ssh/authorized_keys", "# without a line end")
+        self.play("/remote me@vm1 logs", ENTER, ENTER, ENTER, "!pwd", ENTER)
+        self.assertIn("[❯Connect for the first time ]", self.screens[2])
+        self.assertIn("[❯Set up a key ]", self.screens[3])
+        self.assertIn("Made a key without a passphrase", self.results)
+        self.assertIn("Added your key to me@vm1", self.results)
+        self.assertIn("Read 2 entries from 1 source", self.results)
+        self.assertIn(f"\n{home}", self.results)
+        self.assertEqual((home / "asked").read_text(), "asked\n")  # for a password, once
+        ours = (self.dir / ".ssh/id_ed25519.pub").read_text()
+        self.assertEqual((home / ".ssh/authorized_keys").read_text(), f"# without a line end\n{ours}")
+
+    def test_ctrl_c_after_a_wrong_password(self):
+        home = self.machine("vm1")
+        (home / "password").write_text("Permission denied, please try again.\n")  # all that ssh has said by then
+        self.play("/remote me@vm1", ENTER)
+        self.assertIn("Stopped.", self.results)
+        self.assertNotIn("Cannot connect", self.results)
+
+    def test_a_first_login_that_the_user_refuses(self):
+        self.one_login_for_each_command()
+        home = self.machine("vm1")
+        (home / "unknown").write_text("no")
+        self.play("/remote me@vm1", ENTER, ENTER)
+        self.assertIn("did not confirm that this is me@vm1", self.results)
+        self.assertNotIn("Now on", self.results)
+
+    def test_a_key_that_does_not_help(self):
+        self.one_login_for_each_command()
+        home = self.machine("vm1")
+        (home / "password").touch()
+        self.write(".ssh/id_rsa", "secret")
+        self.write(".ssh/id_rsa.pub", f"ssh-rsa {'A' * 60} me@here\n")  # the stand-in takes no such key
+        self.play("/remote me@vm1", ENTER, ENTER)
+        self.assertIn("has your key now, but ssh could not log in with it", self.results)
+        self.assertEqual((home / ".ssh/authorized_keys").read_text(), f"ssh-rsa {'A' * 60} me@here\n")
+        self.assertFalse((self.dir / ".ssh/id_ed25519").exists())
+
+    def test_a_key_is_added_once_only(self):
+        self.machine("vm1")
+        file = self.write("key.pub", f"ssh-ed25519 {'B' * 60} it's $(touch /tmp/no) me\n")
+        machine = self.connect()
+        machine.ask = contextlib.nullcontext
+        for _ in range(2):
+            machine.add_key(file)
+        keys = self.machines / "vm1/.ssh/authorized_keys"
+        self.assertEqual(keys.read_text(), file.read_text())
+        self.assertEqual((keys.stat().st_mode & 0o777, keys.parent.stat().st_mode & 0o777), (0o600, 0o700))
+        with self.assertRaisesRegex(RemoteError, "is no public key"):
+            machine.add_key(self.write("bad.pub", "command=\"x\" ssh-ed25519 AAAA\n"))
 
     def test_tab_offers_no_files_of_this_computer(self):
         self.machine("vm1")

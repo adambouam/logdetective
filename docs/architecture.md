@@ -77,7 +77,8 @@ own reference to the machine, so they can be read again after leaving.
   the mark at the end of the error output proves that all of it came.
 - `Machine.connect()` first logs in with `BatchMode`, so `ssh` cannot ask. If a person is needed, `Screen.step_aside`
   gives the terminal to a second attempt. `ssh` opens `/dev/tty` itself; its input is still our pipe.
-- On Linux one connection is shared by all commands. The `ssh` of Windows cannot do that and logs in each time.
+- On Linux one connection is shared by all commands. The `ssh` of Windows cannot do that and logs in each time, so the
+  window offers to set up a key: `Machine.confirm`, `own_key` and `add_key`, called by `Shell._first_login`.
 - A hanging connection must not hang the window: `Running` looks for Ctrl+C itself while it waits.
 
 ## Installing
