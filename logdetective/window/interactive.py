@@ -606,8 +606,10 @@ class Shell:
         try:
             with self._scanning(fun.PACKING):
                 text = self.case.for_ai()
+                if self.screen.stop:  # Ctrl+C after the last progress report: still a no
+                    raise Stopped
         except Stopped:
-            self.say("Stopped. Nothing was copied.")
+            self.say("Stopped. Nothing was copied or saved.")
             return
         for machine in self.case.missed:
             self.say(f"{machine} could not be read completely, so lines may be missing.", "class:warn")

@@ -16,7 +16,7 @@ from logdetective.finding.evidence import gather
 from logdetective.finding.timeline import Timeline
 from logdetective.finding.trace import find_trace, masked_lines
 from logdetective.output import hints
-from logdetective.output.for_ai import for_ai
+from logdetective.output.for_ai import MAX_SPIKES, for_ai, second_read_note
 from logdetective.output.report import (OutputError, check_output, clean, html_report, terminal_summary,
                                         write_output)
 from logdetective.reading import journal
@@ -65,7 +65,8 @@ def _fill_in_defaults(argv: list[str]) -> list[str]:
     result = []
     for i, arg in enumerate(argv):
         following = argv[i + 1] if i + 1 < len(argv) else ""
-        if arg in ("--for-ai", "--case-file") and not (following.lower().endswith(".md") or following == "-"):
+        to_terminal = arg == "--for-ai" and following == "-"  # with --case-file, - still means piped logs
+        if arg in ("--for-ai", "--case-file") and not (following.lower().endswith(".md") or to_terminal):
             arg = f"--for-ai={DEFAULT_AI}"
         if arg == "--journal" and not journal.PERIOD.fullmatch(following):
             arg = f"--journal={journal.DEFAULT_PERIOD}"
@@ -234,7 +235,7 @@ def run(args) -> int:
         if args.trace:
             code = _trace(reader, entries(reader), args.trace, not args.no_mask)
         else:
-            again = (lambda: entries(LogReader(args.tz, progress))) if ai else None
+            again = (lambda: _read_again(LogReader(args.tz, progress), entries)) if ai else None
             _, _, code = _investigate(reader, entries(reader), args.lookback * 60, not args.no_mask, html, ai,
                                       again)
     hint = hints.access(reader.stats, warnings, args.command)
@@ -254,20 +255,24 @@ def _end_progress(reader: LogReader) -> None:
 
 
 def _investigate(reader, entries, lookback, hide_secrets, html, ai, again=None):
-    """`ai` is where the text for an AI goes: a path, "-" for the terminal only, or None. `again` reads the
-    logs a second time for it."""
+    """`ai` is where the text for an AI goes: a path, "-" for the terminal only, or None. `again` returns a
+    new reader and its entries, to read the logs a second time for it."""
     timeline = Timeline(hide_secrets)
     for entry in entries:
         timeline.add(entry)
     _end_progress(reader)
     analysis = analyse(timeline, lookback)
     if analysis is None:
-        print("No log entries with a timestamp were found.")
+        out = sys.stderr if ai == "-" else sys.stdout  # standard output is only for the text then
+        print("No log entries with a timestamp were found.", file=out)
         for s in reader.stats[:20]:
-            print(f"  {clean(timeline.hide(s.path))}: {s.problem or f'{s.lines} lines, {s.skipped} skipped'}")
+            print(f"  {clean(timeline.hide(s.path))}: {s.problem or f'{s.lines} lines, {s.skipped} skipped'}",
+                  file=out)
         return timeline, None, 2
     text = ai and _for_ai(timeline, analysis, reader.stats, lookback, again)
     if ai == "-":
+        if not sys.stdout.isatty() and hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")  # a file or clip.exe, not Windows' old code page
         print(text, end="")
         return timeline, analysis, 0
     width = shutil.get_terminal_size((100, 24)).columns
@@ -315,11 +320,15 @@ def _trace(reader: LogReader, entries, trace_id: str, hide_secrets: bool) -> int
     return 0
 
 
+def _read_again(reader: LogReader, entries):
+    return reader, entries(reader)
+
+
 def _for_ai(timeline, analysis, stats, lookback, again) -> str:
-    evidence = gather(again(), analysis.spikes, lookback)
-    if sys.stderr.isatty():
-        print("\r\x1b[K", end="", file=sys.stderr, flush=True)
-    return for_ai(timeline, analysis, stats, evidence)
+    reader, entries = again()
+    evidence = gather(entries, analysis.spikes[:MAX_SPIKES], lookback, service_name=timeline.service_name)
+    _end_progress(reader)
+    return for_ai(timeline, analysis, stats, evidence, second_read_note(stats, reader.stats))
 
 
 def create_demo(folder: Path, seed: int = 7):
@@ -354,7 +363,7 @@ def run_demo(argv: list[str]) -> int:
     reader = LogReader(on_progress=_progress if sys.stderr.isatty() else None)
     files, _ = find_files([str(folder / "logs")])
     _, analysis, code = _investigate(reader, reader.read(files), 15 * 60, True, folder / "report.html",
-                                     folder / "for-ai.md", lambda: LogReader().read(files))
+                                     folder / "for-ai.md", lambda: _read_again(LogReader(), lambda r: r.read(files)))
     if code:
         return code
     rank = demo.rank_of_cause(analysis.spikes)

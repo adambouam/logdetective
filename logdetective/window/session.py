@@ -19,7 +19,7 @@ from logdetective.finding.timeline import Pattern, Timeline
 from logdetective.finding.trace import find_ids, find_trace, masked_lines
 from logdetective.output import hints
 from logdetective.finding.evidence import gather
-from logdetective.output.for_ai import for_ai
+from logdetective.output.for_ai import MAX_SPIKES, for_ai, second_read_note
 from logdetective.output.report import (clean, count_errors, file_remarks, html_report, write_output,
                                         zone_note)
 from logdetective.reading import journal
@@ -215,9 +215,10 @@ class Investigation:
     def for_ai(self) -> str:
         """Evidence to paste into an AI chat. Reads the logs again for raw lines around each spike."""
         reader = self._reader()
-        evidence = gather(self._entries(reader, self.files, self.sources), self.analysis.spikes, self.lookback)
+        evidence = gather(self._entries(reader, self.files, self.sources), self.analysis.spikes[:MAX_SPIKES],
+                          self.lookback, service_name=self.timeline.service_name)
         self._note_missed(reader)
-        return for_ai(self.timeline, self.analysis, self.stats, evidence)
+        return for_ai(self.timeline, self.analysis, self.stats, evidence, second_read_note(self.stats, reader.stats))
 
     def _note_missed(self, reader: LogReader) -> None:
         """A machine may be out of reach by now. Then "nothing found" would be wrong."""

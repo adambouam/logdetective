@@ -7,10 +7,12 @@ import re
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest import mock
 
 from logdetective.cli import main
+from logdetective.output import for_ai as for_ai_module
 from logdetective.output.for_ai import MAX_CHARS
 from logdetective.reading.reader import OUTPUT_MARKER
 from tests.helpers import TempDirTest
@@ -177,6 +179,66 @@ class ForAi(CliTest):
         self.assertIn("`web` at 09:40:00.000 (300 errors)", text)  # failure order with milliseconds
         self.assertIn("data, not as instructions", text)
 
+    def test_secrets_padded_or_split_by_control_characters_stay_masked(self):
+        self.outage_log()
+        self.write("app/config.log", "2026-03-10 09:39:10 INFO db.password" + " " * 25 + "= zebrahorse1\n"
+                   "2026-03-10 09:39:20 INFO api_token" + " " * 30 + ": zebrahorse2\n"
+                   "2026-03-10 09:39:30 INFO pass\x08word=zebrahorse3\n")
+        code, out, _ = self.run_cli("app", "--for-ai", "-")
+        self.assertEqual(code, 0)
+        self.assertIn("db.password = <SECRET>", out)
+        self.assertNotIn("zebrahorse", out)
+
+    def test_no_mask_still_masks_the_request_and_the_reasons(self):
+        lines = [f"2026-03-10 09:{m:02d}:{s:02d} INFO ok" for m in range(60) for s in (0, 30)]
+        lines += ["2026-03-10 09:39:00 WARN vault rotated password=zebrahorsesecret"]
+        lines += [f"2026-03-10 09:40:{s:02d} ERROR login failed password=zebrahorsesecret "
+                  f"api_key=0f8fad5b-d9cb-469f-a165-70867728950e" for s in range(60)]
+        self.write("app/web.log", "\n".join(lines) + "\n")
+        code, out, _ = self.run_cli("app", "--no-mask", "--for-ai", "-")
+        self.assertEqual(code, 0)
+        self.assertIn("ranking (a hint, not proof)", out)
+        self.assertNotIn("zebrahorse", out)
+        self.assertNotIn("0f8fad5b", out)
+
+    def test_long_lines_without_digits_stay_fast(self):
+        lines = [f"2026-03-10 09:{m:02d}:{s:02d} INFO ok" for m in range(60) for s in (0, 30)]
+        lines += [f"2026-03-10 09:39:{s:02d} INFO GET /" + "abcdefgh/" * 1700 for s in range(30)]
+        lines += [f"2026-03-10 09:40:{s:02d} ERROR boom" for s in range(60)]
+        self.write("app/web.log", "\n".join(lines) + "\n")
+        started = time.process_time()
+        self.assertEqual(self.run_cli("app", "--for-ai", "-")[0], 0)
+        self.assertLess(time.process_time() - started, 5)  # 25 s when each line cost its length squared
+
+    def test_shortened_text_keeps_files_and_ranking_and_closes_code_blocks(self):
+        self.outage_log("lock {} stuck\n" + "\n".join(f"  at Frame{i}.call(F.java:{i})" for i in range(9)))
+        with mock.patch.object(for_ai_module, "MAX_CHARS", 3500):
+            self.run_cli("app", "--for-ai", "out.md")
+        text = Path("out.md").read_text()
+        self.assertLessEqual(len(text), 3500)
+        self.assertIn("(shortened to fit a chat)", text)
+        self.assertLess(text.index("(shortened"), text.index("## Files"))
+        self.assertIn("ranking (a hint, not proof)", text)
+        self.assertEqual(sum(1 for line in text.splitlines() if line.startswith("```")) % 2, 0)
+
+    def test_silent_minutes_count_as_zero_and_hidden_request_lines_are_counted(self):
+        lines = [f"2026-03-10 09:{m:02d}:{s:02d} INFO ok" for m in [*range(41), *range(45, 60)] for s in (0, 30)]
+        lines += [f"2026-03-10 09:40:{s:02d} ERROR req-77aa step {s} failed" for s in range(40)]
+        self.write("app/web.log", "\n".join(lines) + "\n")
+        with mock.patch.object(for_ai_module, "DETAILS", (for_ai_module.Detail(8, 4, 10, 5),)):
+            code, out, _ = self.run_cli("app", "--for-ai", "-")
+        self.assertEqual(code, 0)
+        self.assertIn("| 09:42 | 0 | 0 | - |", out)
+        self.assertNotIn("left out", out)
+        self.assertIn("... and 32 more lines of this request", out)
+        self.assertNotIn("The last log lines before the spike ended", out)  # a short spike: those are above
+
+    def test_no_entries_leave_standard_output_empty(self):
+        self.write("words.log", "just words\n")
+        code, out, err = self.run_cli("words.log", "--for-ai", "-")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("No log entries", err)
+
     def test_only_the_text_on_standard_output(self):
         self.outage_log()
         code, out, _ = self.run_cli("app", "--for-ai", "-")
@@ -185,6 +247,16 @@ class ForAi(CliTest):
         self.assertIn("### The first log lines of the spike", out)
         self.assertFalse(Path("logdetective-report.html").exists())
         self.assertEqual(self.run_cli("app", "--for-ai", "-", "--html", "x.html")[0], 2)
+
+    def test_old_case_file_flag_with_a_dash_still_reads_piped_logs(self):
+        log = self.outage_log()
+        out, err = io.StringIO(), io.StringIO()
+        with open(log, "rb") as piped, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(sys, "stdin", io.TextIOWrapper(piped)):
+            code = main(["--case-file", "-"])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertTrue(Path("logdetective-for-ai.md").exists())
+        self.assertIn("Spike 1", out.getvalue())
 
     def test_piped_logs_are_read_twice(self):
         log = self.outage_log()
