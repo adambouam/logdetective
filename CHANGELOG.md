@@ -2,7 +2,7 @@
 
 What users notice, newest first. Work that is not released yet stands under "Next".
 
-## Next
+## 1.12.0 (2026-12-26)
 
 - **Lines with two timestamps are understood,** as `docker logs -t`, `/docker` and `kubectl logs --timestamps` print
   them. The second time, thread and logger used to stay in the message, so one message of Spring, Kafka, Redis or nginx
