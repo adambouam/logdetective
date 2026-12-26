@@ -92,7 +92,10 @@ The model is Claude Code: full window, input box always at the bottom, buttons t
 ## Known limits
 
 - `KNOWN_LIMITS` in `tests/check_logs.py` lists formats that are not always analysed correctly.
-- With a rare random seed, a small false spike can appear.
+- With a rare random seed, a small false spike can appear, and the cause can drop out of the top 3: issue #2.
+- Masking misses a key with more than 20 spaces before its value, outside the text for an AI: issue #1.
+- Known problems that are not fixed are GitHub issues with the label `bug`. Add one when you find such a problem,
+  and name it here if agents should know it before they start.
 - Never tried for real: `!sudo ...`. `/remote` was tried with a real SSH server on the same computer, from Linux and
   Windows, and from Linux with Alpine and its busybox in a sandbox and as root in a Docker container with Ubuntu.
   Not yet tried: a VM elsewhere, or a slow line.
